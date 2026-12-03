@@ -93,7 +93,7 @@ Two binaries share one engine crate. `BackStar-Restore.exe` is compiled without 
 **Build from source:**
 
 ```powershell
-git clone https://github.com/st3adyp1ck/BackStar_Backup.git
+git clone https://github.com/belous-ilya/BackStar_Backup.git
 cd BackStar_Backup/backstar
 pnpm install
 pnpm tauri build
