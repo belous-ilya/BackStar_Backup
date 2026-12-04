@@ -561,11 +561,13 @@ pub(crate) fn run_job_with(
     let mut copied_hashes: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
 
-    let parent = repo.latest_snapshot();
-    // The parent is only a link source for the SAME job capturing the SAME source -- the
-    // manifest is the only place that can prove either, so read it once up front. A
-    // missing or unreadable parent manifest simply means "no parent": copy everything.
-    let parent_manifest = parent.as_deref().and_then(|id| repo.read_manifest(id).ok());
+    // The parent is THIS job's newest snapshot, never merely the destination's newest: at a
+    // destination shared by several jobs, another job's snapshot can never be linked from,
+    // so choosing it would make the run copy everything. Linking still requires the SAME
+    // source (checked per source in `parent_link_root`), and the manifest is the only
+    // proof of either; no manifest for this job simply means "no parent": copy everything.
+    let parent_manifest = repo.latest_snapshot_for_job(&job.name);
+    let parent = parent_manifest.as_ref().map(|m| m.id.clone());
     // Reserve the id up front. `allocate_snapshot_id` CREATES the snapshot directory as
     // the reservation (create_dir, AlreadyExists -> next suffix), so two runs started in
     // the same second cannot share a directory even if the run lock was somehow bypassed.
@@ -1448,9 +1450,11 @@ mod tests {
     #[test]
     fn a_manifest_write_failure_names_the_complete_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("proj");
+        // The error text carries the canonical path, so the expectation must too.
+        let root = crate::test_root(&tmp);
+        let src = root.join("proj");
         touch(&src.join("a.txt"), "a");
-        let dest = tmp.path().join("backup");
+        let dest = root.join("backup");
         let j = job(vec![src], dest.clone());
 
         let mut hooks = RunHooks::production();
@@ -1939,6 +1943,38 @@ mod tests {
         assert_eq!(b_second.parent.as_deref(), Some(b_run.id.as_str()));
     }
 
+    /// Found in an end-to-end run: two jobs alternating at ONE destination. Alice's
+    /// second run follows Bob's run, so the destination's newest snapshot is Bob's -- yet
+    /// Alice must still link against HER previous snapshot, not copy everything again.
+    #[test]
+    fn interleaved_jobs_at_one_destination_still_link_against_their_own_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_a = tmp.path().join("alice/proj");
+        for i in 0..5 {
+            touch(&src_a.join(format!("f{i}.txt")), "alice's unchanged content");
+        }
+        let src_b = tmp.path().join("bob/photos");
+        touch(&src_b.join("p.jpg"), "bob's photo");
+        let dest = tmp.path().join("backup");
+
+        let mut job_a = job(vec![src_a], dest.clone());
+        job_a.name = "Alice".into();
+        let mut job_b = job(vec![src_b], dest.clone());
+        job_b.name = "Bob".into();
+
+        let (a_first, _) = run(&job_a);
+        run(&job_b); // now the destination's newest snapshot belongs to Bob
+        let (a_second, _) = run(&job_a);
+
+        assert_eq!(
+            a_second.parent.as_deref(),
+            Some(a_first.id.as_str()),
+            "the parent is Alice's own newest snapshot, not Bob's"
+        );
+        assert_eq!(a_second.files_linked, 5, "every unchanged file is linked");
+        assert_eq!(a_second.files_copied, 0, "nothing is copied again");
+    }
+
     /// MT10, case two: a job edited to point at a DIFFERENT folder with the same leaf
     /// name. The stale parent's `proj` came from the old folder; nothing may be linked
     /// from it, even for byte-identical files.
@@ -2224,16 +2260,18 @@ mod tests {
     #[test]
     fn git_gc_runs_for_git_sources_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let git_src = tmp.path().join("repo-src");
+        // The hook receives canonicalised sources, so the expectations must be canonical.
+        let root = crate::test_root(&tmp);
+        let git_src = root.join("repo-src");
         touch(&git_src.join("f.txt"), "x");
         std::fs::create_dir_all(git_src.join(".git")).unwrap();
-        let worktree_src = tmp.path().join("worktree-src");
+        let worktree_src = root.join("worktree-src");
         touch(&worktree_src.join("f.txt"), "x");
         std::fs::write(worktree_src.join(".git"), "gitdir: elsewhere").unwrap();
-        let plain_src = tmp.path().join("plain");
+        let plain_src = root.join("plain");
         touch(&plain_src.join("f.txt"), "x");
 
-        let mut j = job(vec![git_src.clone(), worktree_src.clone(), plain_src], tmp.path().join("backup"));
+        let mut j = job(vec![git_src.clone(), worktree_src.clone(), plain_src], root.join("backup"));
         j.git_gc = true;
 
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

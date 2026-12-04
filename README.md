@@ -19,6 +19,14 @@ BackStar backs up what you tell it to, the way it told you it would. Point it at
 
 It's a native desktop app — a small Rust engine driving a React UI through Tauri — built to replace a PowerShell + WinForms tool of the same name after that tool quietly proved it could lie about what it had protected.
 
+![BackStar's command center: an integrity ring showing every job protected, the last and next run, and a card per job](docs/screenshots/command-center.png)
+
+| Backup in progress | Snapshot browser |
+| --- | --- |
+| ![A backup in progress: phase steps, a segmented progress meter, transfer rate and time left](docs/screenshots/backup-in-progress.png) | ![The snapshot browser: a timeline of snapshots and the files inside one, each restorable](docs/screenshots/snapshot-browser.png) |
+| **Mirror sync preview** | **Restore overwrite guard** |
+| ![A mirror sync preview listing exactly what will be added and deleted before anything changes](docs/screenshots/mirror-sync-preview.png) | ![The restore overwrite guard warning that a file at the destination is newer than the backup](docs/screenshots/overwrite-guard.png) |
+
 ## Why it exists
 
 The original BackStar worked, mostly. It also had four silent-correctness bugs discovered during a full audit: unicode filenames broke its ANSI-codepage log parser, its own history file already contained an unresolved 8.3 short path (`C:\Users\ST3ADY~1\...`) that defeated its destination-safety guard, its verification pass compared file *metadata* instead of content, and a save could be interrupted mid-write with no atomic fallback. None of those are edge cases in a tool whose entire job is "tell me the truth about whether my files are safe."
@@ -27,35 +35,54 @@ Rather than patch around a WinForms timer parsing `robocopy.exe`'s stdout, BackS
 
 ## Features
 
-**Snapshots**
+### Snapshots
+
 - Versioned, point-in-time backups. Every run creates a new, complete snapshot.
 - Unchanged files are hardlinked, not recopied — N snapshots cost roughly one snapshot's worth of disk, on any filesystem that supports hardlinks.
 - Verified, not assumed: every copied file is BLAKE3-hashed as it is written, then re-read and compared once the copy phase finishes. A mismatch counts as a failed file — a run never reports a clean success over a bad copy.
-- Retention you control. Each job keeps its newest 30 snapshots by default and prunes its own older ones — only after a successful run, never on a failed or cancelled one, and never another job's snapshots at a shared destination. Set `keepSnapshots` to `null` in the config file to keep everything.
+- Retention you control. Each job keeps its newest 30 snapshots by default and prunes its own older ones — only after a successful run, never on a failed or cancelled one, and never another job's snapshots at a shared destination. Change the number, or keep every snapshot, in Settings.
+- Jobs sharing a destination stay independent: each links only against its own previous snapshot, so alternating jobs never fall back to full copies.
 - Every snapshot records the original location of everything in it, in its own manifest inside the repository, so "restore to where it came from" needs no state from the app that took the backup.
 
-**Live Sync (Mirror mode)**
+### Live Sync (Mirror mode)
+
 - A real mirror — the destination ends up matching the source exactly, deletions included. But deletions never run first: they are staged into a `.backstar-trash-<run>` folder at the destination and purged only once the copies have succeeded (any leftover trash is cleaned at the start of the next run), so an interrupted sync can't leave the destination missing files it held before.
 - Interactive runs are always previewed first: BackStar walks both trees and shows the real add/update/delete counts before you confirm — Cancel is the default and the focused control, so a stray Enter can never trigger a sync, from the Home screen or the Jobs screen alike. Files that appear at the destination between preview and run abort the run back to the preview instead of being deleted unreviewed.
 - Refuses to mirror into a snapshot repository — mixing the two modes at one destination would delete backup history, not create a backup.
 
-**Recovery that doesn't depend on BackStar**
+### Recovery that doesn't depend on BackStar
+
 - Every backup destination is self-describing: a `.backstar/` repository folder with plain, browsable snapshot directories underneath. Explorer alone can recover files with no software at all.
 - Each run also refreshes a portable `BackStar-Restore.exe` inside the destination itself — a standalone, read-only CLI tool with no backup capability, compiled without write paths except an explicit restore. Your backups don't need the main app installed anywhere to come back from. It confirms before overwriting a destination file newer than the snapshot copy (`--yes` answers yes up front; without a terminal to ask on, it refuses rather than guesses), and its exit codes are a contract: `0` success, `1` failure or partial restore, `2` usage error.
 - Destinations are identified by volume GUID, not drive letter — plugging your backup drive in as `E:` instead of `D:` doesn't strand it.
 
-**System presets**
+### System presets
+
 - One-click sources for Desktop, Documents, Pictures, Downloads, and App Settings (`%AppData%\Roaming`) — resolved through the real Windows *Known Folder* API, not a hardcoded path, so a relocated Downloads folder is found correctly instead of silently backing up an empty stub.
 
-**Updates**
-- Checks GitHub Releases for a newer version on startup, and on demand from the sidebar's "Check for updates". Downloads with progress shown, then closes and restarts into the new version — jobs, config, and history are untouched. Update packages are signed; the app verifies the signature against a public key baked in at build time before installing anything, and an offline or failed check never interrupts the app.
+### A control panel that explains itself
 
-**Unattended and background-friendly**
+- One honest verdict up front: an integrity ring and a status light per job, computed by the engine — fresh, out of date, at risk, never run — so the screen can never claim more protection than exists.
+- Built-in help everywhere. Every control, badge and readout explains what it does and how on hover *and* on keyboard focus, and every section carries a help hint — no manual needed.
+- A run console with live phase steps, a byte-accurate progress meter, transfer rate and time left. Runs keep going while you browse the rest of the app, and a window that reloads mid-run reconnects to the run instead of losing it.
+- Screens link up: a job card opens its snapshots or its editor, an Activity entry opens the snapshot it made, and empty states lead straight into creating a job.
+- The job editor checks the destination drive as you pick it (filesystem, hardlink support) and asks before discarding unsaved changes.
+- Settings for snapshot retention, update checks, and where BackStar keeps its own configuration, history and scheduled-run log.
+
+![The job editor with built-in help open over the Destination section](docs/screenshots/built-in-help.png)
+
+### Updates
+
+- Checks GitHub Releases for a newer version on startup, and on demand from the sidebar's "Check for updates" or Settings. Downloads with progress shown, then closes and restarts into the new version — jobs, config, and history are untouched. Update packages are signed; the app verifies the signature against a public key baked in at build time before installing anything, and an offline or failed check never interrupts the app.
+
+### Unattended and background-friendly
+
 - Once-a-day scheduling per job, wired straight into Windows Task Scheduler with `StartWhenAvailable` — a run missed because the machine was off or asleep catches up the next time it's awake. If Windows refuses a schedule change, the app says so instead of showing you a schedule that doesn't exist.
 - Lives in the system tray. Minimizing tucks it away; closing the window mid-run hides it to the tray and lets the run finish, while closing it with nothing running exits. The tray's Exit item won't kill a run in progress — it shows the window (and its Cancel button) instead.
 - Single-instance enforced at the OS level — a second launch focuses the existing window instead of racing it for the same destination — and a lock file inside each destination keeps a scheduled run and an interactive one from ever writing the same backup at once.
 
-**Safety by construction, not by convention**
+### Safety by construction, not by convention
+
 - Every copy lands via a temp file and an atomic rename — an interrupted process can leave a stray temp file, never a corrupted snapshot.
 - Destination-safety guards canonicalise both source and destination (expanding 8.3 short names, environment variables, and symlinks) before any destructive check runs, and fail *closed* — an unresolvable path is refused, not allowed through.
 - Exclusion rules match case-insensitively, the way NTFS does, and are rooted against both the source and destination side, closing a bug class where an exclude only worked from one direction.
@@ -106,9 +133,14 @@ Prerequisites: Rust (stable, MSVC toolchain), Node.js + pnpm, and the WebView2 r
 ```powershell
 cd backstar
 pnpm install
+# Once per fresh clone: the app bundles the portable restore tool, and the Tauri build
+# step refuses to compile anything in the app crate until it exists.
+cargo build --release -p backstar-restore
 pnpm tauri dev      # run the app with hot reload
-cargo test --workspace   # run the engine + app test suite
+cargo test --workspace   # run the engine + app + restore CLI test suite
 cargo clippy --workspace --all-targets
+pnpm build          # typecheck and build the UI
+pnpm test           # UI unit tests (Node's built-in runner; Node 22.18 or newer)
 ```
 
 ## Releasing
@@ -119,13 +151,13 @@ The update-signing private key lives in the `TAURI_SIGNING_PRIVATE_KEY` repo sec
 
 ## Quality
 
-BackStar carries 348 Rust tests across the engine, the app shell, and the restore CLI, including:
+BackStar carries 360 Rust tests across the engine, the app shell, and the restore CLI, plus UI unit tests for the formatting and status logic, including:
 
 - A **golden restore test** — backs up a fixture tree with unicode names, near-`MAX_PATH` paths, alternate data streams, read-only/hidden files, and a zero-byte file, then restores it and byte-compares every file against the original.
 - A **hardlink safety test** — writes into a file inside snapshot *N* and asserts snapshot *N-1* is untouched, guarding the single most dangerous failure mode a hardlinked snapshot store can have.
 - Regression tests for every documented bug in the original PowerShell implementation, so none of them can come back.
 
-Every feature that touches the real OS — the system tray, single-instance enforcement, and Windows Task Scheduler integration — was verified against the actual OS behavior (real process counts, real window state, a real `schtasks.exe` round trip) rather than trusted on inspection alone.
+Every feature that touches the real OS — the system tray, single-instance enforcement, and Windows Task Scheduler integration — was verified against the actual OS behavior (real process counts, real window state, a real `schtasks.exe` round trip) rather than trusted on inspection alone. The 2.2 release was also exercised end to end through the same headless path Task Scheduler uses: hardlinking across runs, a file locked mid-run (partial outcome, exit code 3), per-job retention, a mirror's staged deletions, and a byte-identical restore with the portable tool. Every finding and its fix is logged in [docs/AUDIT.md](docs/AUDIT.md).
 
 ## License
 

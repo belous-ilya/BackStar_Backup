@@ -14,7 +14,7 @@ use backstar_core::repo::{Repo, SnapshotEntry, SnapshotListing, SnapshotManifest
 use backstar_core::restore::OverwritePolicy;
 use serde::Deserialize;
 
-use crate::runner::{find_job, RunHandle, Runner};
+use crate::runner::{find_job, RunHandle, RunKind, Runner};
 use crate::CmdResult;
 
 /// Load the job and (maybe) its repository, distinguishing "no backups yet" from real
@@ -150,14 +150,19 @@ pub enum RestoreTarget {
     Custom { folder: String },
 }
 
+/// Where a restore writes. The manifest is loaded ONLY for an original-location restore,
+/// the one case that needs it: a snapshot whose manifest is damaged, or an interrupted
+/// run's manifest-less leftover, is listed as browsable (F19/F35) and must stay
+/// restorable to a folder the user picks -- the same rule F24 applied to the CLI.
 fn compute_destination(
-    manifest: &SnapshotManifest,
+    load_manifest: impl FnOnce() -> CmdResult<SnapshotManifest>,
     snapshot_rel: &Path,
     target: &RestoreTarget,
 ) -> CmdResult<PathBuf> {
     match target {
         RestoreTarget::Original => {
-            backstar_core::restore::resolve_original_path(manifest, snapshot_rel).ok_or_else(|| {
+            let manifest = load_manifest()?;
+            backstar_core::restore::resolve_original_path(&manifest, snapshot_rel).ok_or_else(|| {
                 "no record of where this item came from on this machine -- choose a folder \
                  to restore it to instead"
                     .to_string()
@@ -209,8 +214,11 @@ pub fn plan_restore_overwrites(
     validate_snapshot_id(&snapshot_id)?;
     let rel = validate_snapshot_rel(&snapshot_rel)?;
     let (_job, repo) = require_repo(&job_id)?;
-    let manifest = repo.read_manifest(&snapshot_id).map_err(|e| e.to_string())?;
-    let dest = compute_destination(&manifest, &rel, &target)?;
+    let dest = compute_destination(
+        || repo.read_manifest(&snapshot_id).map_err(|e| e.to_string()),
+        &rel,
+        &target,
+    )?;
     backstar_core::restore::plan_restore(&repo, &snapshot_id, &rel, &dest)
         .map_err(|e| e.to_string())
 }
@@ -230,7 +238,6 @@ pub fn start_restore(
     validate_snapshot_id(&snapshot_id)?;
     let rel = validate_snapshot_rel(&snapshot_rel)?;
     let (_job, repo) = require_repo(&job_id)?;
-    let manifest = repo.read_manifest(&snapshot_id).map_err(|e| e.to_string())?;
     let policy = OverwritePolicy::from(overwrite.unwrap_or_default());
 
     let item_path = repo.snapshot_dir(&snapshot_id).join(&rel);
@@ -238,7 +245,11 @@ pub fn start_restore(
         return Err(format!("nothing at {snapshot_rel:?} in snapshot {snapshot_id:?}"));
     }
 
-    let dest = compute_destination(&manifest, &rel, &target)?;
+    let dest = compute_destination(
+        || repo.read_manifest(&snapshot_id).map_err(|e| e.to_string()),
+        &rel,
+        &target,
+    )?;
 
     // Guard here too, not only inside `backstar_core::restore::restore`: a clear error
     // before a thread even spawns beats one that only shows up in the activity feed after
@@ -251,6 +262,7 @@ pub fn start_restore(
 
     runner.start(
         label,
+        RunKind::Restore,
         move |cancel, emit| {
             // F3: hold the repository's run lock for the restore's duration. Restore is
             // read-only on the repo, but it must not race a run's retention prune deleting
@@ -390,20 +402,39 @@ mod tests {
             copied_hashes: Default::default(),
         };
         let target = RestoreTarget::Custom { folder: r"D:\Recovered".to_string() };
+        let load = || Ok(manifest.clone());
 
         assert_eq!(
-            compute_destination(&manifest, Path::new("proj/notes.txt"), &target).unwrap(),
+            compute_destination(load, Path::new("proj/notes.txt"), &target).unwrap(),
             PathBuf::from(r"D:\Recovered\notes.txt"),
             "a file lands in the chosen folder under its own name"
         );
         assert_eq!(
-            compute_destination(&manifest, Path::new("proj"), &target).unwrap(),
+            compute_destination(load, Path::new("proj"), &target).unwrap(),
             PathBuf::from(r"D:\Recovered\proj"),
             "a directory becomes a same-named subfolder"
         );
         assert!(
-            compute_destination(&manifest, Path::new(""), &target).is_err(),
+            compute_destination(load, Path::new(""), &target).is_err(),
             "a whole snapshot root has no single name to restore under"
         );
+    }
+
+    /// A damaged or manifest-less snapshot is listed as browsable, so it must stay
+    /// restorable to a chosen folder: only an original-location restore reads the manifest.
+    #[test]
+    fn only_an_original_location_restore_needs_the_manifest() {
+        let unreadable = || -> CmdResult<SnapshotManifest> { Err("manifest unreadable".into()) };
+
+        let custom = RestoreTarget::Custom { folder: r"D:\Recovered".to_string() };
+        assert_eq!(
+            compute_destination(unreadable, Path::new("proj/notes.txt"), &custom).unwrap(),
+            PathBuf::from(r"D:\Recovered\notes.txt"),
+            "a custom folder restore never touches the manifest"
+        );
+
+        let err = compute_destination(unreadable, Path::new("proj/notes.txt"), &RestoreTarget::Original)
+            .unwrap_err();
+        assert!(err.contains("manifest unreadable"), "the real reason surfaces: {err}");
     }
 }

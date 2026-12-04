@@ -1,3 +1,14 @@
+import type { ReactNode } from "react";
+import { Icon, Tip, vars, type IconName } from "./hud";
+import { toneColor } from "./format";
+
+const TONES: Record<"warn" | "danger" | "info", { icon: IconName; tone: "warn" | "danger" | "accent" }> = {
+  warn: { icon: "alert", tone: "warn" },
+  danger: { icon: "alert", tone: "danger" },
+  info: { icon: "info", tone: "accent" },
+};
+
+/** A full-width system message strip: an icon, a title, a body, and an optional dismiss. */
 export function Banner({
   tone,
   title,
@@ -7,36 +18,40 @@ export function Banner({
   tone: "warn" | "danger" | "info";
   title: string;
   onDismiss?: () => void;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
-  const tint =
-    tone === "danger" ? "var(--c-danger)" : tone === "warn" ? "var(--c-warn)" : "var(--c-accent)";
+  const t = TONES[tone];
+  const color = toneColor(t.tone);
   return (
     <div
-      className="rounded-[var(--radius-card)] border px-4 py-3"
-      style={{
-        borderColor: `color-mix(in srgb, ${tint} 35%, var(--c-border))`,
-        background: `color-mix(in srgb, ${tint} 8%, var(--c-surface))`,
-      }}
+      className="hud-panel flex gap-3 px-4 py-3"
+      data-toned=""
+      style={vars({ "--tone": color })}
       role={tone === "danger" ? "alert" : "status"}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="text-[13px] font-semibold" style={{ color: tint }}>
-          {title}
+      <Icon name={t.icon} className="mt-0.5 size-4 shrink-0" style={{ color }} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-start justify-between gap-3">
+          <div className="hud-title text-[13.5px]" style={{ color }}>
+            {title}
+          </div>
+          {onDismiss && (
+            <Tip tip="Hide this message. It does not undo or fix anything.">
+              <button
+                type="button"
+                onClick={onDismiss}
+                aria-label="Dismiss"
+                className="-m-1 grid size-6 place-items-center rounded transition-colors hover:bg-white/5"
+                style={{ color: "var(--c-text-faint)" }}
+              >
+                <Icon name="x" className="size-3.5" />
+              </button>
+            </Tip>
+          )}
         </div>
-        {onDismiss && (
-          <button
-            onClick={onDismiss}
-            aria-label="Dismiss"
-            className="text-[12px] font-medium"
-            style={{ color: tint }}
-          >
-            Dismiss
-          </button>
-        )}
-      </div>
-      <div className="mt-1 text-[13px]" style={{ color: "var(--c-text-dim)" }}>
-        {children}
+        <div className="mt-1 text-[13px]" style={{ color: "var(--c-text-dim)" }}>
+          {children}
+        </div>
       </div>
     </div>
   );

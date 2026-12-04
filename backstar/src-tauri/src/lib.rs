@@ -16,7 +16,7 @@ use backstar_core::events::{Event, RunOutcome};
 use backstar_core::mirror::MirrorPreview;
 use backstar_core::presets::{self, Preset};
 use backstar_core::volume::{self, VolumeCapability};
-use runner::{RunHandle, Runner};
+use runner::{RunHandle, RunKind, Runner, RunningInfo};
 use status::AppStatus;
 use tauri::{Emitter, Manager};
 
@@ -149,6 +149,32 @@ fn upsert_job(cfg: &mut Config, mut job: backstar_core::config::Job) -> backstar
     job
 }
 
+/// Two destination spellings that name the same folder: Windows paths compare
+/// case-insensitively, either slash, with or without a trailing separator.
+fn same_dest(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// The server decides a saved job's portable destination record, never the client.
+///
+/// `resolve_dest` PREFERS that record whenever its volume is mounted, and a run only
+/// backfills a missing one. So a record carried over a destination edit kept every run --
+/// scheduled ones included -- writing to the OLD folder while the old drive stayed plugged
+/// in, with nothing on screen saying so. The rule: the stored record survives only when the
+/// destination is unchanged; any other save (an edited destination, a new job, a client
+/// sending a record of its own) clears it, and the next successful run captures the new one.
+fn reconcile_portable_dest(cfg: &Config, job: &mut Job) {
+    job.dest_portable = cfg
+        .jobs
+        .iter()
+        .find(|stored| !job.id.trim().is_empty() && stored.id == job.id)
+        .filter(|stored| same_dest(&stored.dest, &job.dest))
+        .and_then(|stored| stored.dest_portable.clone());
+}
+
 fn remove_job(cfg: &mut Config, job_id: &str) -> Result<(), String> {
     let before = cfg.jobs.len();
     cfg.jobs.retain(|j| j.id != job_id);
@@ -228,10 +254,11 @@ pub struct SaveJobResponse {
 #[tauri::command(async)]
 fn save_job(
     state: tauri::State<'_, AppState>,
-    job: backstar_core::config::Job,
+    mut job: backstar_core::config::Job,
 ) -> CmdResult<SaveJobResponse> {
     let mut cfg = load_config()?;
     validate_job(&cfg, &job)?;
+    reconcile_portable_dest(&cfg, &mut job);
     let saved = upsert_job(&mut cfg, job);
     let path = Config::path().map_err(|e| e.to_string())?;
     cfg.save_to(&path).map_err(|e| e.to_string())?;
@@ -595,11 +622,16 @@ fn start_run(
 
     let keep_snapshots = cfg.keep_snapshots;
     let label = job.name.clone();
+    let kind = match job.kind {
+        JobKind::Snapshot => RunKind::Snapshot,
+        JobKind::Mirror => RunKind::Mirror,
+    };
     let sink_app = app.clone();
     let done_app = app.clone();
 
     runner.start(
         label,
+        kind,
         move |cancel, emit| execute_job(job, job_id, keep_snapshots, expected_deletes, cancel, emit),
         move |ev| {
             let _ = sink_app.emit(runner::EVENT_CHANNEL, &ev);
@@ -703,9 +735,74 @@ fn cancel_run(runner: tauri::State<'_, Runner>) -> bool {
     runner.cancel()
 }
 
+/// The operation in flight in this process, if any. A window that reloads mid-run (the
+/// error screen's Reload, or F5) uses this to reattach its run panel -- the run itself
+/// never stopped, only the page that was watching it.
 #[tauri::command]
-fn running_job(runner: tauri::State<'_, Runner>) -> Option<String> {
-    runner.running_label()
+fn running_job(runner: tauri::State<'_, Runner>) -> Option<RunningInfo> {
+    runner.running()
+}
+
+/// The headless run log's file name inside the state dir (F43). Shared by `main.rs`, which
+/// writes it, and `get_settings`, which shows the user where it is.
+pub const HEADLESS_LOG_NAME: &str = "backstar-headless.log";
+
+/// The most snapshots per job the retention setting accepts. Far beyond any daily
+/// schedule's practical need; the bound exists so a typo cannot store something absurd.
+const MAX_KEEP_SNAPSHOTS: u32 = 10_000;
+
+/// The Settings view's data: the app-wide retention policy plus where BackStar keeps its
+/// own state, so a user can find (and back up) their configuration and logs.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDto {
+    /// Keep-newest-N snapshots per job; `None` keeps every snapshot.
+    pub keep_snapshots: Option<u32>,
+    pub config_path: String,
+    pub history_path: String,
+    pub headless_log_path: String,
+}
+
+fn settings_from(cfg: &Config) -> CmdResult<SettingsDto> {
+    let dir = backstar_core::config::state_dir().map_err(|e| e.to_string())?;
+    Ok(SettingsDto {
+        keep_snapshots: cfg.keep_snapshots,
+        config_path: Config::path().map_err(|e| e.to_string())?.display().to_string(),
+        history_path: History::default_path().map_err(|e| e.to_string())?.display().to_string(),
+        headless_log_path: dir.join(HEADLESS_LOG_NAME).display().to_string(),
+    })
+}
+
+#[tauri::command(async)]
+fn get_settings() -> CmdResult<SettingsDto> {
+    settings_from(&load_config()?)
+}
+
+/// Validate a retention value before it is persisted. `0` is refused rather than
+/// reinterpreted: the engine treats 0 as "keep everything", and a UI that let someone type
+/// 0 meaning "keep none" would silently do the opposite. Keep-everything is `None`.
+fn validate_keep_snapshots(keep: Option<u32>) -> CmdResult<()> {
+    match keep {
+        Some(0) => Err("Keep at least 1 snapshot per job, or choose to keep every snapshot.".into()),
+        Some(n) if n > MAX_KEEP_SNAPSHOTS => Err(format!(
+            "Keep at most {MAX_KEEP_SNAPSHOTS} snapshots per job, or choose to keep every \
+             snapshot."
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Set the app-wide retention policy (D2): keep the newest `keep` snapshots per job, or
+/// every snapshot when `None`. Takes effect at each job's next successful run, which is
+/// when pruning happens -- nothing is deleted by saving this.
+#[tauri::command(async)]
+fn set_keep_snapshots(keep: Option<u32>) -> CmdResult<SettingsDto> {
+    validate_keep_snapshots(keep)?;
+    let mut cfg = load_config()?;
+    cfg.keep_snapshots = keep;
+    let path = Config::path().map_err(|e| e.to_string())?;
+    cfg.save_to(&path).map_err(|e| e.to_string())?;
+    settings_from(&cfg)
 }
 
 /// The full run history, oldest first -- the Activity view's data source (F61). Reading is
@@ -793,6 +890,8 @@ pub fn run() {
             cancel_run,
             running_job,
             get_history,
+            get_settings,
+            set_keep_snapshots,
             restore_cmd::list_snapshots,
             restore_cmd::browse_snapshot,
             restore_cmd::resolve_restore_original,
@@ -903,6 +1002,45 @@ mod tests {
         let b = upsert_job(&mut cfg, bare_job("B"));
         assert_ne!(a.id, b.id);
         assert_eq!(cfg.jobs.len(), 2);
+    }
+
+    fn portable(guid: &str) -> backstar_core::volume::PortableDest {
+        backstar_core::volume::PortableDest {
+            volume_guid_path: format!(r"\\?\Volume{{{guid}}}\"),
+            relative: PathBuf::from("Backups"),
+        }
+    }
+
+    /// Found in review: an edited destination kept the OLD drive's portable record, and
+    /// `resolve_dest` prefers that record while its volume is mounted -- so every run kept
+    /// writing to the old folder. The record survives only an unchanged destination.
+    #[test]
+    fn a_destination_edit_drops_the_old_drive_record() {
+        let mut cfg = Config::default();
+        let mut stored = bare_job("Projects");
+        stored.sources = vec![PathBuf::from(r"D:\src")];
+        stored.dest = PathBuf::from(r"E:\Backups");
+        stored.dest_portable = Some(portable("old-e-drive"));
+        let stored = upsert_job(&mut cfg, stored);
+
+        // The client sends the stored record back unchanged, with a NEW destination.
+        let mut edited = stored.clone();
+        edited.dest = PathBuf::from(r"F:\New");
+        reconcile_portable_dest(&cfg, &mut edited);
+        assert_eq!(edited.dest_portable, None, "a new destination must not resolve to the old drive");
+
+        // The same folder, spelled differently, keeps the record.
+        let mut respelled = stored.clone();
+        respelled.dest = PathBuf::from("e:/backups/");
+        respelled.dest_portable = None; // even if the client dropped it
+        reconcile_portable_dest(&cfg, &mut respelled);
+        assert_eq!(respelled.dest_portable, Some(portable("old-e-drive")));
+
+        // A client cannot inject a record: a new job starts with none.
+        let mut fresh = bare_job("Other");
+        fresh.dest_portable = Some(portable("injected"));
+        reconcile_portable_dest(&cfg, &mut fresh);
+        assert_eq!(fresh.dest_portable, None);
     }
 
     #[test]
@@ -1116,6 +1254,44 @@ mod tests {
         let ok = SaveJobResponse { job: bare_job("P"), schedule_applied: true, schedule_error: None };
         let json = serde_json::to_string(&ok).unwrap();
         assert!(json.contains("\"scheduleError\":null"), "{json}");
+    }
+
+    // ------------------------------------------------------- Settings: retention
+
+    /// 0 is refused, not stored: the engine reads 0 as "keep everything", the opposite of
+    /// what someone typing 0 would mean. Keep-everything is spelled `None`.
+    #[test]
+    fn retention_validation_refuses_zero_and_absurd_values() {
+        assert!(validate_keep_snapshots(None).is_ok(), "keep everything");
+        assert!(validate_keep_snapshots(Some(1)).is_ok());
+        assert!(validate_keep_snapshots(Some(30)).is_ok());
+        assert!(validate_keep_snapshots(Some(MAX_KEEP_SNAPSHOTS)).is_ok());
+
+        let zero = validate_keep_snapshots(Some(0)).unwrap_err();
+        assert!(zero.contains("at least 1"), "{zero}");
+        let huge = validate_keep_snapshots(Some(MAX_KEEP_SNAPSHOTS + 1)).unwrap_err();
+        assert!(huge.contains(&MAX_KEEP_SNAPSHOTS.to_string()), "{huge}");
+    }
+
+    /// The Settings wire shape the UI's types.ts mirrors, with the state paths under the
+    /// one state dir and the headless log named exactly as main.rs writes it.
+    #[test]
+    fn settings_dto_serialises_camel_case_with_real_state_paths() {
+        let cfg = Config { keep_snapshots: Some(12), ..Config::default() };
+        let dto = settings_from(&cfg).unwrap();
+        assert_eq!(dto.keep_snapshots, Some(12));
+        let dir = backstar_core::config::state_dir().unwrap();
+        assert_eq!(dto.config_path, dir.join("config.json").display().to_string());
+        assert!(dto.headless_log_path.ends_with(HEADLESS_LOG_NAME), "{}", dto.headless_log_path);
+        assert!(Path::new(&dto.history_path).starts_with(&dir), "{}", dto.history_path);
+
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["keepSnapshots"], 12, "{json}");
+        for key in ["configPath", "historyPath", "headlessLogPath"] {
+            assert!(json[key].is_string(), "{key} missing: {json}");
+        }
+        let all = settings_from(&Config { keep_snapshots: None, ..Config::default() }).unwrap();
+        assert!(serde_json::to_value(&all).unwrap()["keepSnapshots"].is_null());
     }
 
     // ------------------------------------------------------- L11: default_excludes DTO

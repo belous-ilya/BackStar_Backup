@@ -1,40 +1,98 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { BackstarEvent, JobStats, RunOutcome } from "./types";
-
-/** What kind of operation this panel is driving -- result framing depends on it. */
-export type RunKind = "snapshot" | "mirror" | "restore";
+import type { BackstarEvent, JobStats, RunKind, RunOutcome, RunningInfo } from "./types";
+import { duration, human, outcomeLabel, plural, rate, toneColor, type Tone } from "./format";
+import { Bar, Icon, Led, Panel, SectionHeader, Stat, Tag, Tip, type IconName } from "./hud";
 
 type Phase = "idle" | "scanning" | "copying" | "done";
 
-export function human(bytes: number): string {
-  const GB = 1 << 30;
-  const MB = 1 << 20;
-  const KB = 1 << 10;
-  if (bytes >= GB) return `${(bytes / GB).toFixed(2)} GB`;
-  if (bytes >= MB) return `${(bytes / MB).toFixed(1)} MB`;
-  if (bytes >= KB) return `${(bytes / KB).toFixed(0)} KB`;
-  return `${bytes} B`;
+/** What the shell's top-bar indicator shows about the run while the console is hidden. */
+export interface RunSummary {
+  phase: Phase;
+  /** `null` while there is no denominator yet (starting, scanning). */
+  pct: number | null;
 }
 
-export function duration(ms: number): string {
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+/** How each kind of run is named and explained wherever it is shown. */
+export const RUN_KIND: Record<RunKind, { label: string; tone: Tone; tip: string; cancelTip: string }> = {
+  snapshot: {
+    label: "Snapshot backup",
+    tone: "accent",
+    tip: "Creates a new point-in-time snapshot. Unchanged files are hardlinked from the previous snapshot, so they appear in full but cost no extra disk space.",
+    cancelTip:
+      "Stop after the files in flight. The partial snapshot is deleted, so nothing half-captured is ever mistaken for a backup. Earlier snapshots are untouched.",
+  },
+  mirror: {
+    label: "Mirror sync",
+    tone: "danger",
+    tip: "Makes the destination match the source exactly, including deleting files that no longer exist in the source.",
+    cancelTip:
+      "Stop after the files in flight. Files staged for deletion are moved back, so nothing is lost; files already copied or updated stay updated.",
+  },
+  restore: {
+    label: "Restore",
+    tone: "ok",
+    tip: "Copies files out of a snapshot back onto this computer. The snapshot itself is never modified.",
+    cancelTip:
+      "Stop after the files in flight. Files already restored stay where they were written; the snapshot is untouched.",
+  },
+};
+
+const STEPS: { phase: Phase; label: string; tip: string }[] = [
+  { phase: "idle", label: "Init", tip: "Starting the run and locking the destination so no other run can write to it at the same time." },
+  { phase: "scanning", label: "Scan", tip: "Walking the folders to find every file and work out what changed. No data is written yet." },
+  { phase: "copying", label: "Transfer", tip: "Copying new and changed files, hashing each one as it is written." },
+  { phase: "done", label: "Complete", tip: "The run has ended. The result, any warnings and the verification report are shown below." },
+];
+const PHASE_ORDER: Phase[] = ["idle", "scanning", "copying", "done"];
+
+function PhaseSteps({ phase }: { phase: Phase }) {
+  const at = PHASE_ORDER.indexOf(phase);
+  return (
+    <ol className="flex flex-wrap items-center gap-x-2 gap-y-1" aria-label="Run phases">
+      {STEPS.map((s, i) => {
+        const state = i < at || phase === "done" ? "done" : i === at ? "active" : "pending";
+        return (
+          <li key={s.phase} className="flex items-center gap-2">
+            <Tip tip={s.tip}>
+              <span
+                tabIndex={0}
+                className="hud-label flex items-center gap-1.5"
+                style={{
+                  color:
+                    state === "active"
+                      ? "var(--c-accent)"
+                      : state === "done"
+                        ? "var(--c-text-dim)"
+                        : "var(--c-text-faint)",
+                }}
+                aria-current={state === "active" ? "step" : undefined}
+              >
+                <Led
+                  tone={state === "done" ? "ok" : state === "active" ? "accent" : "neutral"}
+                  pulse={state === "active"}
+                />
+                {String(i + 1).padStart(2, "0")} {s.label}
+              </span>
+            </Tip>
+            {i < STEPS.length - 1 && (
+              <span className="h-px w-6" style={{ background: "var(--c-border-strong)" }} aria-hidden="true" />
+            )}
+          </li>
+        );
+      })}
+    </ol>
+  );
 }
 
-export function outcomeLabel(o: RunOutcome): { text: string; tint: string } {
-  if (o === "ok") return { text: "Completed", tint: "var(--c-ok)" };
-  if (o === "cancelled") return { text: "Cancelled", tint: "var(--c-warn)" };
-  if ("partial" in o)
-    return {
-      text: `Completed with ${o.partial.failed} file${o.partial.failed === 1 ? "" : "s"} failed`,
-      tint: "var(--c-warn)",
-    };
-  return { text: `Failed: ${o.failed.reason}`, tint: "var(--c-danger)" };
-}
+const OUTCOME_ICON: Record<Tone, IconName> = {
+  ok: "check",
+  warn: "alert",
+  danger: "x",
+  accent: "info",
+  neutral: "info",
+};
 
 /**
  * Drives one backup run or restore to completion, listening on the shared event channel.
@@ -42,17 +100,25 @@ export function outcomeLabel(o: RunOutcome): { text: string; tint: string } {
  * `start` is called once, on mount, to kick the operation off (`invoke("start_run", ...)`
  * or `invoke("start_restore", ...)`); everything after that is identical between the two,
  * because both emit the same `backstar_core::events::Event` sequence over the same channel.
+ *
+ * `attached` is the reattach path: the window reloaded while a run was already in flight
+ * (`running_job` said so). Nothing is started; the panel listens from here on, and is
+ * honest that the events before this point were not seen.
  */
 export function RunPanel({
   title,
   kind,
   start,
+  attached = false,
   onFinished,
+  onSummary,
 }: {
   title: string;
   kind: RunKind;
   start: () => Promise<unknown>;
+  attached?: boolean;
   onFinished: () => void;
+  onSummary?: (s: RunSummary) => void;
 }) {
   const [phase, setPhase] = useState<Phase>("idle");
   const [scan, setScan] = useState({ files: 0, bytes: 0 });
@@ -69,9 +135,14 @@ export function RunPanel({
   const [verify, setVerify] = useState<{ examined: number; mismatches: string[] }[]>([]);
   const [result, setResult] = useState<{ outcome: RunOutcome; stats: JobStats } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The run ended but its terminal event was never seen (a reattached panel that came
+  // back after the end): say so and point at Activity, which recorded it.
+  const [unseenEnd, setUnseenEnd] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const startedAt = useRef<number>(Date.now());
+  const copyStartedAt = useRef<number | null>(null);
+  const sawEnd = useRef(false);
   // L9: StrictMode runs this component's mount effect twice in dev. The listener may be
   // re-registered freely, but the run itself must be started exactly once per mounted
   // panel (a fresh run gets a fresh panel, keyed by App, hence a fresh ref).
@@ -79,7 +150,7 @@ export function RunPanel({
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: (() => void)[] = [];
 
     const onEvent = (e: { payload: BackstarEvent }) => {
       if (disposed) return;
@@ -97,6 +168,7 @@ export function RunPanel({
           break;
         case "planReady":
           setPlan({ toCopy: ev.toCopy, toLink: ev.toLink, bytes: ev.bytesToCopy, deletes: ev.deletes });
+          copyStartedAt.current = Date.now();
           setPhase("copying");
           break;
         case "overallProgress":
@@ -107,6 +179,9 @@ export function RunPanel({
             bytesTotal: ev.bytesTotal,
           });
           setCurrent(ev.current);
+          // A reattached panel never saw planReady; progress itself proves the phase.
+          if (copyStartedAt.current === null) copyStartedAt.current = Date.now();
+          setPhase((p) => (p === "done" ? p : "copying"));
           break;
         case "fileFailed":
           setFailures((f) => [...f, { path: ev.path, message: ev.message }]);
@@ -124,10 +199,20 @@ export function RunPanel({
           setVerify((v) => [...v, { examined: ev.examined, mismatches: ev.mismatches }]);
           break;
         case "runDone":
+          sawEnd.current = true;
           setResult({ outcome: ev.outcome, stats: ev.stats });
           setPhase("done");
           break;
       }
+    };
+
+    // The shell emits this after every terminal path, after runDone. Seeing it without a
+    // runDone means the result went by unseen.
+    const onFinishedSignal = () => {
+      if (disposed || sawEnd.current) return;
+      sawEnd.current = true;
+      setUnseenEnd(true);
+      setPhase("done");
     };
 
     (async () => {
@@ -135,12 +220,14 @@ export function RunPanel({
       // fast-failing run's terminal runDone otherwise races the in-flight registration,
       // is dropped, and this panel wedges on "scanning" forever.
       try {
-        const un = await listen<BackstarEvent>("backstar://event", onEvent);
-        if (disposed) {
-          un();
-          return;
+        for (const un of await Promise.all([
+          listen<BackstarEvent>("backstar://event", onEvent),
+          listen<unknown>("backstar://run-finished", onFinishedSignal),
+        ])) {
+          if (disposed) un();
+          else unlisteners.push(un);
         }
-        unlisten = un;
+        if (disposed) return;
       } catch (e) {
         if (!disposed) {
           setError(`Could not listen for run events: ${String(e)}`);
@@ -148,12 +235,26 @@ export function RunPanel({
         }
         return;
       }
+
+      if (attached) {
+        // The run may have ended between the check that brought us here and the listener
+        // going live: ask again now that nothing can be missed.
+        try {
+          const still = await invoke<RunningInfo | null>("running_job");
+          if (!disposed && still === null) onFinishedSignal();
+        } catch {
+          // Leave the panel listening; the run-finished signal still resolves it.
+        }
+        return;
+      }
+
       if (startFired.current) return;
       startFired.current = true;
       try {
         await start();
       } catch (e) {
         if (!disposed) {
+          sawEnd.current = true;
           setError(String(e));
           setPhase("done");
         }
@@ -162,7 +263,7 @@ export function RunPanel({
 
     return () => {
       disposed = true;
-      unlisten?.();
+      for (const un of unlisteners) un();
     };
     // Intentionally empty: `start` is expected to be a stable closure captured once at
     // mount time (this component is remounted fresh whenever a new operation begins), not
@@ -186,20 +287,41 @@ export function RunPanel({
         : progress.filesTotal > 0
           ? Math.round((progress.files / progress.filesTotal) * 100)
           : 0
-      : 0;
-  const elapsed = now - startedAt.current;
+      : phase === "done" && result && result.outcome === "ok"
+        ? 100
+        : null;
 
-  // An ETA is only offered once there is a real denominator and enough samples for the
-  // rate to mean anything. A number that swings wildly is worse than no number.
-  const eta =
-    phase === "copying" && progress.files > 50 && progress.filesTotal > progress.files
-      ? ((elapsed / progress.files) * (progress.filesTotal - progress.files)) / 1000
-      : null;
+  useEffect(() => {
+    onSummary?.({ phase, pct });
+  }, [phase, pct, onSummary]);
+
+  // Once the run reports its end, the engine's own measured duration is the truth; the
+  // ticking clock only covers the time in between (and a sub-second run would otherwise
+  // freeze on the last tick, which can predate the run's own start event).
+  const elapsed =
+    phase === "done" && result && result.stats.durationMs > 0
+      ? result.stats.durationMs
+      : Math.max(0, now - startedAt.current);
+  const copyMs = copyStartedAt.current === null ? 0 : now - copyStartedAt.current;
+  const speed = phase === "copying" ? rate(progress.bytes, copyMs) : null;
+
+  // An ETA is only offered once there is a real denominator and enough elapsed transfer
+  // for the rate to mean anything. A number that swings wildly is worse than no number.
+  const eta = (() => {
+    if (phase !== "copying" || copyMs < 3000) return null;
+    if (progress.bytesTotal > 0 && progress.bytes > 0 && progress.bytesTotal > progress.bytes) {
+      return ((progress.bytesTotal - progress.bytes) / progress.bytes) * copyMs;
+    }
+    if (progress.files > 50 && progress.filesTotal > progress.files) {
+      return ((progress.filesTotal - progress.files) / progress.files) * copyMs;
+    }
+    return null;
+  })();
 
   const planLine = (() => {
     if (!plan || phase === "done") return null;
     if (kind === "snapshot") {
-      return `${plan.toCopy.toLocaleString()} to copy (${human(plan.bytes)}) · ${plan.toLink.toLocaleString()} unchanged, linked from the previous snapshot`;
+      return `${plural(plan.toCopy, "file")} to copy (${human(plan.bytes)}) · ${plan.toLink.toLocaleString()} unchanged, linked from the previous snapshot`;
     }
     if (kind === "mirror") {
       const deletes =
@@ -208,195 +330,263 @@ export function RunPanel({
           : plan.deletes > 0
             ? ` · ${plan.deletes.toLocaleString()} to permanently delete`
             : null;
-      return `${plan.toCopy.toLocaleString()} to copy or update (${human(plan.bytes)}) — unchanged files are skipped${deletes ?? ""}`;
+      return `${plural(plan.toCopy, "file")} to copy or update (${human(plan.bytes)}) — unchanged files are skipped${deletes ?? ""}`;
     }
-    return `${plan.toCopy.toLocaleString()} to restore (${human(plan.bytes)})`;
+    return `${plural(plan.toCopy, "file")} to restore (${human(plan.bytes)})`;
   })();
 
+  const k = RUN_KIND[kind];
+  const outcome = result ? outcomeLabel(result.outcome) : null;
+  const endTone: Tone = outcome ? outcome.tone : error ? "danger" : "neutral";
+
   return (
-    <div className="mx-auto flex max-w-[860px] flex-col gap-5">
-      <section
-        className="rounded-[var(--radius-card)] border p-7"
-        style={{ background: "var(--c-surface)" }}
-      >
-        <div className="flex items-baseline justify-between">
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em]">{title}</h1>
-          <span
-            className="text-[13px] tabular-nums"
-            style={{ color: "var(--c-text-dim)" }}
-            aria-hidden="true"
+    <div className="flex flex-col gap-5">
+      <Panel tone={phase === "done" ? endTone : k.tone} className="overflow-hidden p-6" aria-label="Run console">
+        {phase !== "done" && <div className="hud-scan" aria-hidden="true" />}
+        <div className="relative flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <Tag tone={k.tone} tip={k.tip}>
+                {k.label}
+              </Tag>
+              {attached && (
+                <Tag
+                  tone="neutral"
+                  tip={`This window reloaded while the run was in progress, and reconnected to it. The run itself never stopped; progress before the reconnect is not shown here${kind === "restore" ? "." : ", and the full result is recorded in Activity."}`}
+                >
+                  Reconnected
+                </Tag>
+              )}
+            </div>
+            <h1 className="hud-title mt-2 truncate text-[24px]">{title}</h1>
+          </div>
+          <Tip
+            tip={
+              phase === "done" && result
+                ? "How long the whole run took, as the engine measured it."
+                : attached
+                  ? "Time since this window reconnected to the run. The run started earlier."
+                  : "Time since the run started."
+            }
           >
-            {duration(elapsed)}
-          </span>
+            <div className="text-right" tabIndex={0}>
+              <div className="hud-label">{phase === "done" && result ? "Duration" : attached ? "Since reconnect" : "Elapsed"}</div>
+              <div className="hud-num text-[22px]" style={{ color: "var(--c-text-dim)" }}>
+                {duration(elapsed)}
+              </div>
+            </div>
+          </Tip>
         </div>
 
-        {phase === "idle" && (
-          <>
-            {/* F64: before runStarted (a directory restore's scan, or just IPC latency)
-                there is genuinely nothing to report yet -- say so. */}
-            <p className="mt-4 text-[14px]" style={{ color: "var(--c-text-dim)" }} role="status">
-              Starting…
-            </p>
-            <div
-              className="mt-3 h-1.5 overflow-hidden rounded-full"
-              style={{ background: "var(--c-surface-2)" }}
-              role="progressbar"
-              aria-label="Starting"
-            >
-              <div
-                className="h-full w-1/3 rounded-full"
-                style={{
-                  background: "var(--c-accent)",
-                  animation: "backstar-indeterminate 1.4s ease-in-out infinite",
-                }}
-              />
-            </div>
-          </>
-        )}
+        <div className="relative mt-5">
+          <PhaseSteps phase={phase} />
+        </div>
 
-        {phase === "scanning" && (
-          <>
-            <p className="mt-4 text-[14px]" style={{ color: "var(--c-text-dim)" }} role="status">
-              Scanning — {scan.files.toLocaleString()} files, {human(scan.bytes)}
-            </p>
-            {/* Indeterminate on purpose: until the walk finishes there is no denominator,
-                and a percentage here would be invented. */}
-            <div
-              className="mt-3 h-1.5 overflow-hidden rounded-full"
-              style={{ background: "var(--c-surface-2)" }}
-              role="progressbar"
-              aria-label="Scanning files"
-            >
-              <div
-                className="h-full w-1/3 rounded-full"
-                style={{
-                  background: "var(--c-accent)",
-                  animation: "backstar-indeterminate 1.4s ease-in-out infinite",
-                }}
+        {phase !== "done" && (
+          <div className="relative mt-6" role="status" aria-live="polite">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="hud-num text-[44px] font-semibold leading-none" style={{ color: "var(--c-accent)" }}>
+                {pct === null ? "--" : `${pct}%`}
+              </div>
+              <div className="text-[13px]" style={{ color: "var(--c-text-dim)" }}>
+                {phase === "idle" && (attached ? "Reconnecting to the running operation…" : "Starting…")}
+                {phase === "scanning" &&
+                  `Scanning — ${plural(scan.files, "file")} found, ${human(scan.bytes)}`}
+                {phase === "copying" &&
+                  `${progress.files.toLocaleString()} / ${plural(progress.filesTotal, "file")}`}
+              </div>
+            </div>
+            <div className="mt-3">
+              <Bar
+                pct={phase === "copying" ? pct : null}
+                label={phase === "copying" ? "Run progress" : phase === "scanning" ? "Scanning files" : "Starting"}
               />
             </div>
-          </>
-        )}
 
-        {phase === "copying" && (
-          <>
-            <div className="mt-4 flex items-baseline justify-between" role="status">
-              <span className="text-[28px] font-semibold tabular-nums tracking-[-0.02em]">
-                {pct}%
-              </span>
-              <span className="text-[13px] tabular-nums" style={{ color: "var(--c-text-dim)" }}>
-                {progress.files.toLocaleString()} / {progress.filesTotal.toLocaleString()} files
-                {eta !== null && ` · ~${duration(eta * 1000)} left`}
-              </span>
-            </div>
-            <div
-              className="mt-3 h-1.5 overflow-hidden rounded-full"
-              style={{ background: "var(--c-surface-2)" }}
-              role="progressbar"
-              aria-valuenow={pct}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-label="Run progress"
-            >
-              <div
-                className="h-full rounded-full transition-[width] duration-300"
-                style={{ width: `${pct}%`, background: "var(--c-accent)" }}
+            <div className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <Stat
+                label="Files"
+                value={phase === "copying" ? progress.files.toLocaleString() : scan.files.toLocaleString()}
+                sub={phase === "copying" ? `of ${progress.filesTotal.toLocaleString()}` : "found so far"}
+                tip="Files processed so far. While scanning, this counts files found; while transferring, files finished."
+              />
+              <Stat
+                label="Data"
+                value={human(phase === "copying" ? progress.bytes : scan.bytes)}
+                sub={phase === "copying" ? `of ${human(progress.bytesTotal)}` : "found so far"}
+                tip="Bytes processed so far, out of the total this run has to move."
+              />
+              <Stat
+                label="Rate"
+                value={speed ?? "--"}
+                sub="write speed"
+                tip="Average transfer speed since copying began. Shown once there is enough data to be meaningful."
+              />
+              <Stat
+                label="Time left"
+                value={eta === null ? "--" : `~${duration(eta)}`}
+                sub="estimate"
+                tip="A rough estimate from the progress so far. Left blank until the rate settles, because a wildly swinging number is worse than none."
               />
             </div>
+
             {current && (
-              <p
-                className="selectable mt-3 truncate font-mono text-[12px]"
-                style={{ color: "var(--c-text-faint)" }}
-                title={current}
-              >
-                {current}
+              <div className="hud-well mt-4 flex items-center gap-2 px-3 py-2">
+                <span className="hud-label shrink-0">Now</span>
+                <span
+                  className="selectable truncate font-mono text-[12px]"
+                  style={{ color: "var(--c-text-dim)" }}
+                  title={current}
+                >
+                  {current}
+                </span>
+              </div>
+            )}
+
+            {planLine && (
+              <p className="mt-3 text-[12.5px]" style={{ color: "var(--c-text-faint)" }}>
+                {planLine}
               </p>
             )}
-          </>
+          </div>
         )}
 
-        {phase === "done" && result && (
-          <>
-            <p
-              className="mt-4 text-[15px] font-semibold"
-              style={{ color: outcomeLabel(result.outcome).tint }}
-              role="status"
-            >
-              {outcomeLabel(result.outcome).text}
-            </p>
-            <dl className="mt-4 grid grid-cols-2 gap-x-8 gap-y-2 text-[13px] sm:grid-cols-4">
-              <div>
-                <dt style={{ color: "var(--c-text-faint)" }}>
-                  {kind === "restore" ? "Restored" : "Copied"}
-                </dt>
-                <dd className="tabular-nums">{result.stats.filesCopied.toLocaleString()}</dd>
+        {phase === "done" && (
+          <div className="relative mt-6">
+            {(outcome || error || unseenEnd) && (
+              <div className="flex items-start gap-3" role="status">
+                <div
+                  className="grid size-10 shrink-0 place-items-center rounded-full border"
+                  style={{
+                    color: toneColor(endTone),
+                    borderColor: toneColor(endTone),
+                    boxShadow: `0 0 20px -6px ${toneColor(endTone)}`,
+                  }}
+                >
+                  <Icon name={OUTCOME_ICON[endTone]} className="size-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="hud-title text-[17px]" style={{ color: toneColor(endTone) }}>
+                    {outcome
+                      ? outcome.text
+                      : error
+                        ? "The operation could not run"
+                        : "The operation finished while this window was away"}
+                  </p>
+                  {error && (
+                    <p className="selectable mt-1 text-[13px]" style={{ color: "var(--c-text-dim)" }}>
+                      {error}
+                    </p>
+                  )}
+                  {unseenEnd && !outcome && (
+                    <p className="mt-1 text-[13px]" style={{ color: "var(--c-text-dim)" }}>
+                      {kind === "restore"
+                        ? "Restores are not recorded in Activity — check the restore destination to confirm the files arrived."
+                        : "Its result was recorded — open Activity to see how it went."}
+                    </p>
+                  )}
+                </div>
               </div>
-              {kind === "snapshot" && (
-                <div>
-                  <dt style={{ color: "var(--c-text-faint)" }}>Linked</dt>
-                  <dd className="tabular-nums">{result.stats.filesLinked.toLocaleString()}</dd>
-                </div>
-              )}
-              <div>
-                <dt style={{ color: "var(--c-text-faint)" }}>Written</dt>
-                <dd className="tabular-nums">{human(result.stats.bytesCopied)}</dd>
+            )}
+
+            {result && (
+              <div className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-4">
+                <Stat
+                  label={kind === "restore" ? "Restored" : "Copied"}
+                  value={result.stats.filesCopied.toLocaleString()}
+                  tip={
+                    kind === "restore"
+                      ? "Files written to the restore destination."
+                      : "Files written this run because they were new or had changed."
+                  }
+                />
+                {kind === "snapshot" && (
+                  <Stat
+                    label="Linked"
+                    value={result.stats.filesLinked.toLocaleString()}
+                    tip="Unchanged files hardlinked from the previous snapshot: they appear in full in this snapshot but use no extra disk space."
+                  />
+                )}
+                <Stat
+                  label="Written"
+                  value={human(result.stats.bytesCopied)}
+                  tip="Data actually written to disk this run."
+                />
+                {kind === "snapshot" && (
+                  <Stat
+                    label="Saved by linking"
+                    value={human(result.stats.bytesLinked)}
+                    tone="ok"
+                    tip="Disk space hardlinking saved compared with copying every unchanged file again."
+                  />
+                )}
+                {result.stats.filesFailed > 0 && (
+                  <Stat
+                    label="Failed"
+                    value={result.stats.filesFailed.toLocaleString()}
+                    tone="danger"
+                    tip="Files that could not be copied, usually because another program had them locked. They are listed below and are retried on the next run."
+                  />
+                )}
+                {/* F54: a mirror's deletions are the number the user confirmed -- report them. */}
+                {kind === "mirror" && result.stats.filesDeleted > 0 && (
+                  <Stat
+                    label="Deleted"
+                    value={result.stats.filesDeleted.toLocaleString()}
+                    tone="danger"
+                    tip="Files removed from the destination because they no longer exist in the source. They were staged in a trash folder and purged only after the copies succeeded."
+                  />
+                )}
+                {result.stats.filesSkipped > 0 && (
+                  <Stat
+                    label="Kept newer"
+                    value={result.stats.filesSkipped.toLocaleString()}
+                    tone="warn"
+                    tip="Files left untouched because the copy already at the destination was newer than the backup, as you chose."
+                  />
+                )}
+                {kind === "snapshot" && result.stats.snapshotsPruned > 0 && (
+                  <Stat
+                    label="Pruned"
+                    value={result.stats.snapshotsPruned.toLocaleString()}
+                    tip="Older snapshots of this job removed by the retention setting (Settings → Snapshot retention). Files still shared with newer snapshots are not lost."
+                  />
+                )}
+                {result.stats.reparseSkipped > 0 && (
+                  <Stat
+                    label="Links skipped"
+                    value={result.stats.reparseSkipped.toLocaleString()}
+                    tip="Junctions and symbolic links are never followed, so a backup can never wander outside its source. Whatever they point to was not backed up through the link."
+                  />
+                )}
               </div>
-              {kind === "snapshot" && (
-                <div>
-                  <dt style={{ color: "var(--c-text-faint)" }}>Saved by linking</dt>
-                  <dd className="tabular-nums">{human(result.stats.bytesLinked)}</dd>
-                </div>
-              )}
-              {/* F54: a mirror's deletions are the number the user confirmed -- report them. */}
-              {kind === "mirror" && result.stats.filesDeleted > 0 && (
-                <div>
-                  <dt style={{ color: "var(--c-danger)" }}>Permanently deleted</dt>
-                  <dd className="tabular-nums" style={{ color: "var(--c-danger)" }}>
-                    {result.stats.filesDeleted.toLocaleString()}
-                  </dd>
-                </div>
-              )}
-              {result.stats.filesSkipped > 0 && (
-                <div>
-                  <dt style={{ color: "var(--c-warn)" }}>Kept (destination newer)</dt>
-                  <dd className="tabular-nums">{result.stats.filesSkipped.toLocaleString()}</dd>
-                </div>
-              )}
-              {kind === "snapshot" && result.stats.snapshotsPruned > 0 && (
-                <div>
-                  <dt style={{ color: "var(--c-text-faint)" }}>Old snapshots pruned</dt>
-                  <dd className="tabular-nums">{result.stats.snapshotsPruned.toLocaleString()}</dd>
-                </div>
-              )}
-              {result.stats.reparseSkipped > 0 && (
-                <div>
-                  <dt style={{ color: "var(--c-text-faint)" }}>Junctions/symlinks skipped</dt>
-                  <dd className="tabular-nums">{result.stats.reparseSkipped.toLocaleString()}</dd>
-                </div>
-              )}
-            </dl>
+            )}
 
             {/* The post-copy verification pass (D1): "checked nothing" and "all clean" are
                 different statements, and only the second is reassuring. */}
             {verify.map((v, i) =>
               v.mismatches.length === 0 ? (
-                <p
+                <Tip
                   key={i}
-                  className="mt-3 text-[13px]"
-                  style={{ color: "var(--c-ok)" }}
-                  role="status"
+                  tip="After copying, BackStar re-reads every copied file and compares its BLAKE3 hash with the hash taken while it was written. A match means the copy on disk is byte-for-byte what was read."
                 >
-                  Verified {v.examined.toLocaleString()} file{v.examined === 1 ? "" : "s"}, no
-                  mismatches
-                </p>
-              ) : (
-                <div key={i} role="alert">
-                  <p className="mt-3 text-[13px] font-semibold" style={{ color: "var(--c-danger)" }}>
-                    Verification failed for {v.mismatches.length} of{" "}
-                    {v.examined.toLocaleString()} file{v.examined === 1 ? "" : "s"} — the bad
-                    copies were removed and will be re-copied on the next run
+                  <p
+                    className="mt-4 flex items-center gap-2 text-[13px]"
+                    style={{ color: "var(--c-ok)" }}
+                    tabIndex={0}
+                  >
+                    <Icon name="shield" className="size-4" />
+                    Verified {plural(v.examined, "file")} — no mismatches
                   </p>
-                  <ul className="mt-1 space-y-1">
+                </Tip>
+              ) : (
+                <div key={i} role="alert" className="mt-4">
+                  <p className="flex items-center gap-2 text-[13px] font-semibold" style={{ color: "var(--c-danger)" }}>
+                    <Icon name="alert" className="size-4" />
+                    Verification failed for {v.mismatches.length} of {plural(v.examined, "file")} — the
+                    bad copies were removed and will be copied again on the next run
+                  </p>
+                  <ul className="mt-1 space-y-1 pl-6">
                     {v.mismatches.slice(0, 10).map((m, j) => (
                       <li key={j} className="selectable font-mono text-[12px]">
                         {m}
@@ -406,76 +596,68 @@ export function RunPanel({
                 </div>
               ),
             )}
-          </>
+          </div>
         )}
 
-        {error && (
-          <p className="mt-4 text-[13px]" style={{ color: "var(--c-danger)" }} role="alert">
-            {error}
-          </p>
-        )}
-
-        {planLine && (
-          <p className="mt-4 text-[12.5px]" style={{ color: "var(--c-text-faint)" }}>
-            {planLine}
-          </p>
-        )}
-
-        <div className="mt-6 flex gap-2">
+        <div className="relative mt-6 flex gap-2">
           {phase !== "done" ? (
-            <button
-              onClick={() => {
-                // L16: the click must be acknowledged -- a run may take seconds to notice.
-                setCancelling(true);
-                invoke("cancel_run").catch(() => setCancelling(false));
-              }}
-              disabled={cancelling}
-              className="rounded-md px-4 py-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
-              style={{ background: "var(--c-surface-2)", color: "var(--c-text)" }}
-            >
-              {cancelling ? "Cancelling…" : "Cancel"}
-            </button>
+            <Tip tip={cancelling ? "Stopping after the files in flight…" : k.cancelTip}>
+              <button
+                type="button"
+                onClick={() => {
+                  // L16: the click must be acknowledged -- a run may take seconds to notice.
+                  setCancelling(true);
+                  invoke("cancel_run").catch(() => setCancelling(false));
+                }}
+                disabled={cancelling}
+                className="btn btn-ghost-danger"
+              >
+                <Icon name="stop" />
+                {cancelling ? "Cancelling…" : "Cancel"}
+              </button>
+            </Tip>
           ) : (
-            <button
-              onClick={onFinished}
-              className="rounded-md px-4 py-2 text-[13px] font-medium"
-              style={{ background: "var(--c-accent)", color: "var(--c-on-accent)" }}
+            <Tip
+              tip={
+                kind === "restore"
+                  ? "Close this report and return to where you were. Restores are not recorded in Activity, so note anything above you need."
+                  : "Close this report and return to where you were. The result stays in Activity."
+              }
             >
-              Done
-            </button>
+              <button type="button" onClick={onFinished} className="btn btn-primary" autoFocus>
+                <Icon name="check" />
+                Done
+              </button>
+            </Tip>
           )}
         </div>
-      </section>
+      </Panel>
 
       {warnings.length > 0 && (
-        <section
-          className="rounded-[var(--radius-card)] border p-5"
-          style={{
-            background: "var(--c-surface)",
-            borderColor: "color-mix(in srgb, var(--c-warn) 35%, var(--c-border))",
-          }}
-        >
-          <h2 className="text-[14px] font-semibold" style={{ color: "var(--c-warn)" }}>
-            {warnings.length} warning{warnings.length === 1 ? "" : "s"} during this run
-          </h2>
+        <Panel tone="warn" className="p-5">
+          <SectionHeader
+            title={`${plural(warnings.length, "warning")} during this run`}
+            help="Problems that did not stop the run but that you should know about — a source that was skipped, a folder that could not be read, or a destination that cannot save space with hardlinks."
+          />
           <ul className="mt-3 space-y-1.5">
             {warnings.map((w, i) => (
-              <li key={i} className="selectable text-[12.5px]" style={{ color: "var(--c-text-dim)" }}>
+              <li key={i} className="selectable flex gap-2 text-[12.5px]" style={{ color: "var(--c-text-dim)" }}>
+                <span style={{ color: "var(--c-warn)" }} aria-hidden="true">
+                  ▸
+                </span>
                 {w}
               </li>
             ))}
           </ul>
-        </section>
+        </Panel>
       )}
 
       {failures.length > 0 && (
-        <section
-          className="rounded-[var(--radius-card)] border p-5"
-          style={{ background: "var(--c-surface)" }}
-        >
-          <h2 className="text-[14px] font-semibold" style={{ color: "var(--c-warn)" }}>
-            {failures.length} file{failures.length === 1 ? "" : "s"} could not be copied
-          </h2>
+        <Panel tone="danger" className="p-5">
+          <SectionHeader
+            title={`${plural(failures.length, "file")} could not be copied`}
+            help="Usually a file that another program held locked. The rest of the run still completed; these files are retried on the next run."
+          />
           <ul className="mt-3 space-y-1.5">
             {failures.slice(0, 20).map((f, i) => (
               <li key={i} className="selectable font-mono text-[12px]">
@@ -489,7 +671,7 @@ export function RunPanel({
               …and {failures.length - 20} more
             </p>
           )}
-        </section>
+        </Panel>
       )}
     </div>
   );

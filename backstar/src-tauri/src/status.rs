@@ -26,7 +26,7 @@
 
 use std::path::Path;
 
-use backstar_core::config::{Config, History, HistoryEntry, Job, JobKind};
+use backstar_core::config::{Config, DailySchedule, History, HistoryEntry, Job, JobKind};
 use backstar_core::volume::{self, ProbeOutcome};
 use serde::Serialize;
 
@@ -48,13 +48,24 @@ pub struct JobStatus {
     pub enabled: bool,
     pub dest: String,
     pub missing_sources: Vec<String>,
+    /// Custom source folders only; system presets are counted in `preset_count`.
     pub source_count: usize,
+    /// System presets (Desktop, Documents, ...) this job includes. A preset-only job has
+    /// `source_count == 0` and must not read as backing up nothing.
+    pub preset_count: usize,
+    /// When this job runs unattended, if at all -- so Home can show it and compute the
+    /// next scheduled run without a second config read.
+    pub schedule: Option<DailySchedule>,
+    /// This job's own verdict, by the same rules the headline uses -- the status light on
+    /// its card. The headline is the worst enabled job's verdict.
+    pub health: JobHealth,
     /// The latest run that counts as protection (F17: never a Cancelled or Failed entry).
     pub last_run: Option<HistoryEntry>,
     /// The latest attempt regardless of outcome (F17): when this is newer than
     /// `last_run`, the card must say the last run failed or was cancelled.
     pub last_attempt: Option<HistoryEntry>,
-    /// Manifest-backed snapshots only (F47).
+    /// This job's own manifest-backed snapshots (F47), not those of other jobs that share
+    /// its destination.
     pub snapshot_count: usize,
     /// Manifest-less dirs (an interrupted run's leftovers, pruned by the next run) --
     /// counted as their own signal, never as backups (F47).
@@ -67,6 +78,42 @@ pub struct JobStatus {
     pub same_volume_as_source: bool,
     /// A scheduled job whose last protection is more than a day-plus-grace old (F41).
     pub scheduled_missed: bool,
+}
+
+/// One job's protection verdict. Computed here, never in the UI, so a card's status light
+/// and the headline can never disagree about what "fresh" or "at risk" means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobHealth {
+    /// Ran successfully within the stale window, sources present, destination reachable.
+    Ok,
+    /// Its last successful run is older than the stale window (or its time is unreadable).
+    Stale,
+    /// A source folder is missing or the destination drive is unavailable.
+    AtRisk,
+    /// Never completed a successful run.
+    NeverRun,
+    /// Disabled: listed for browsing, outside the protection math.
+    Disabled,
+}
+
+/// A job's verdict, by exactly the rules `summarise` applies to the headline: a missing
+/// source or an unavailable drive outranks any history; then never-run; then freshness.
+fn job_health(j: &JobStatus) -> JobHealth {
+    if !j.enabled {
+        return JobHealth::Disabled;
+    }
+    if !j.missing_sources.is_empty() || matches!(j.volume, ProbeOutcome::Unavailable { .. }) {
+        return JobHealth::AtRisk;
+    }
+    match &j.last_run {
+        None => JobHealth::NeverRun,
+        // An unparseable timestamp cannot prove freshness, so it reads as stale.
+        Some(e) => match hours_since(&e.timestamp) {
+            Some(h) if h <= STALE_AFTER_HOURS => JobHealth::Ok,
+            _ => JobHealth::Stale,
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -91,12 +138,18 @@ pub struct AppStatus {
 
 /// Snapshot counts for the status surface (F47): manifest-backed only, with the
 /// interrupted-run leftovers and damaged manifests counted as their own signals.
-fn snapshot_counts(dest: &Path) -> (usize, usize, usize) {
+///
+/// The complete count is THIS job's own snapshots (its manifests name it), so two jobs
+/// sharing a destination do not each claim the other's -- the same per-job rule
+/// retention prunes by. Leftovers and damaged records cannot be attributed to a job, so
+/// they stay destination-wide: a warning about them is worth seeing on every job there.
+fn snapshot_counts(dest: &Path, job_name: &str) -> (usize, usize, usize) {
     let Ok(repo) = backstar_core::repo::Repo::open(dest) else {
         return (0, 0, 0);
     };
     let listing = repo.list_snapshots_full();
-    (listing.manifests.len(), listing.incomplete.len(), listing.unreadable.len())
+    let own = listing.manifests.iter().filter(|m| m.job == job_name).count();
+    (own, listing.incomplete.len(), listing.unreadable.len())
 }
 
 /// Whether two paths live on the same volume, compared by serial number rather than by
@@ -168,7 +221,7 @@ pub fn compute(cfg: &Config, history: &History) -> AppStatus {
             let volume = volume::probe_destination(&dest);
             let same_vol = job.sources.iter().any(|s| same_volume(s, &dest));
             let (snapshot_count, incomplete_snapshots, unreadable_snapshots) =
-                snapshot_counts(&dest);
+                snapshot_counts(&dest, &job.name);
 
             // F41: a scheduled job whose last protection is older than the interval plus
             // grace missed a fire (the machine was off, or the task never existed).
@@ -180,7 +233,7 @@ pub fn compute(cfg: &Config, history: &History) -> AppStatus {
                     None => false,
                 };
 
-            JobStatus {
+            let mut status = JobStatus {
                 job_id: job.id.clone(),
                 job_name: job.name.clone(),
                 kind: job.kind,
@@ -188,6 +241,10 @@ pub fn compute(cfg: &Config, history: &History) -> AppStatus {
                 dest: dest.display().to_string(),
                 missing_sources: missing,
                 source_count: job.sources.len(),
+                preset_count: job.presets.len(),
+                schedule: job.schedule,
+                // Placeholder until the full status exists; set just below.
+                health: JobHealth::Ok,
                 last_run,
                 last_attempt,
                 snapshot_count,
@@ -196,7 +253,9 @@ pub fn compute(cfg: &Config, history: &History) -> AppStatus {
                 volume,
                 same_volume_as_source: same_vol,
                 scheduled_missed,
-            }
+            };
+            status.health = job_health(&status);
+            status
         })
         .collect();
 
@@ -219,13 +278,29 @@ pub fn compute(cfg: &Config, history: &History) -> AppStatus {
 /// job drags it down, by name -- never "the best job wins" wishful framing.
 fn summarise(jobs: &[JobStatus]) -> (Protection, String, String) {
     // Disabled jobs are listed for browsing (F62) but never enter the protection math.
+    let configured = jobs.len();
     let jobs: Vec<&JobStatus> = jobs.iter().filter(|j| j.enabled).collect();
     if jobs.is_empty() {
-        return (
-            Protection::NoJobs,
-            "No backups configured".into(),
-            "Add a job to choose what gets backed up and where it goes.".into(),
-        );
+        // "No backups configured" would be false with jobs on file: say what is true.
+        return if configured == 0 {
+            (
+                Protection::NoJobs,
+                "No backups configured".into(),
+                "Add a job to choose what gets backed up and where it goes.".into(),
+            )
+        } else {
+            (
+                Protection::NoJobs,
+                if configured == 1 {
+                    "The only job is disabled".into()
+                } else {
+                    format!("All {configured} jobs are disabled")
+                },
+                "Nothing is being backed up right now. Enable a job in Jobs to resume \
+                 protection; existing backups stay browsable in Snapshots."
+                    .into(),
+            )
+        };
     }
 
     let missing: usize = jobs.iter().map(|j| j.missing_sources.len()).sum();
@@ -266,25 +341,30 @@ fn summarise(jobs: &[JobStatus]) -> (Protection, String, String) {
         return (
             Protection::NeverRun,
             "No backup has run yet".into(),
-            "Everything is configured, but nothing has been backed up. Run a job to create \
-             your first snapshot."
+            "Everything is configured, but nothing has been backed up. Run a job to make \
+             your first backup."
                 .into(),
         );
     }
-    // F16: one never-run job among otherwise-protected ones is not "protected".
+    // F16: one never-run job among otherwise-protected ones is not "protected". The detail
+    // claims only what was checked: other jobs may still be stale, so it never says they
+    // are fine.
     if let Some(j) = never_run.first() {
-        return (
-            Protection::AtRisk,
-            format!("{} has never been backed up", j.job_name),
-            "Every other configured job is fine, but this one protects nothing yet. Run it \
-             to create its first snapshot."
-                .into(),
-        );
+        let detail = if never_run.len() == 1 {
+            "This job protects nothing yet. Run it to make its first backup.".to_string()
+        } else {
+            format!(
+                "{} jobs have never run, so they protect nothing yet. Run each one to make \
+                 its first backup.",
+                never_run.len()
+            )
+        };
+        return (Protection::AtRisk, format!("{} has never been backed up", j.job_name), detail);
     }
 
     // Worst-freshness-first: the stalest job is the headline. An unparseable timestamp
     // counts as infinitely stale -- "cannot prove fresh" is not "fresh".
-    let stalest = jobs
+    let stale: Vec<(&JobStatus, i64)> = jobs
         .iter()
         .filter_map(|j| {
             j.last_run
@@ -294,7 +374,23 @@ fn summarise(jobs: &[JobStatus]) -> (Protection, String, String) {
                 .or(Some((*j, i64::MAX)))
                 .filter(|(_, h)| *h > STALE_AFTER_HOURS)
         })
-        .max_by_key(|(_, h)| *h);
+        .collect();
+    let stalest = stale.iter().copied().max_by_key(|(_, h)| *h);
+
+    // Only a claim the checks above support: with one stale job among several, every
+    // other job has passed the missing, unavailable, never-run and freshness checks.
+    let stale_detail = if stale.len() > 1 {
+        format!(
+            "{} jobs are out of date; this is the oldest. Anything changed since their last \
+             runs is not backed up.",
+            stale.len()
+        )
+    } else if jobs.len() > 1 {
+        "Anything changed in it since then is not backed up. The other jobs are up to date."
+            .to_string()
+    } else {
+        "Anything changed in it since then is not backed up.".to_string()
+    };
 
     match stalest {
         Some((j, h)) => (
@@ -309,8 +405,7 @@ fn summarise(jobs: &[JobStatus]) -> (Protection, String, String) {
                     if h / 24 == 1 { "" } else { "s" }
                 )
             },
-            "Anything changed in it since then is not backed up. The other jobs are fine."
-                .into(),
+            stale_detail,
         ),
         None => {
             // Every enabled job is fresh.
@@ -332,7 +427,9 @@ fn summarise(jobs: &[JobStatus]) -> (Protection, String, String) {
             (
                 Protection::Protected,
                 if worst < 1 {
-                    "Backed up just now".into()
+                    // `worst` is whole hours, so "< 1" spans up to 59 minutes: "just now"
+                    // would overstate it.
+                    "Backed up within the last hour".into()
                 } else {
                     format!("Backed up {worst} hour{} ago", if worst == 1 { "" } else { "s" })
                 },
@@ -394,6 +491,9 @@ mod tests {
             dest: r"D:\B".into(),
             missing_sources: vec![],
             source_count: 1,
+            preset_count: 0,
+            schedule: None,
+            health: JobHealth::Ok,
             last_run,
             last_attempt: None,
             snapshot_count: 0,
@@ -457,7 +557,106 @@ mod tests {
         assert!(matches!(p, Protection::Stale), "{p:?}");
         assert!(head.contains("Old"), "{head}");
         assert!(head.contains("5 days"), "{head}");
-        assert!(detail.contains("other jobs are fine"), "{detail}");
+        assert!(detail.contains("other jobs are up to date"), "{detail}");
+    }
+
+    /// The stale detail claims only what was checked: a lone job has no "other jobs", and
+    /// with several stale jobs the others are NOT up to date.
+    #[test]
+    fn the_stale_detail_never_vouches_for_jobs_it_did_not_clear() {
+        let (_, _, lone) = summarise(&[js("Old", "b", Some(entry("Old", "b", "OK", 24 * 5)))]);
+        assert!(!lone.contains("other"), "a single job has no others: {lone}");
+
+        let (p, head, several) = summarise(&[
+            js("Fresh", "a", Some(entry("Fresh", "a", "OK", 1))),
+            js("Old", "b", Some(entry("Old", "b", "OK", 24 * 5))),
+            js("Older", "c", Some(entry("Older", "c", "OK", 24 * 9))),
+        ]);
+        assert!(matches!(p, Protection::Stale), "{p:?}");
+        assert!(head.contains("Older"), "the oldest is named: {head}");
+        assert!(several.contains("2 jobs are out of date"), "{several}");
+        assert!(!several.contains("up to date. "), "{several}");
+    }
+
+    /// The never-run detail must not call other jobs fine: they may still be stale.
+    #[test]
+    fn the_never_run_detail_does_not_vouch_for_other_jobs() {
+        let (p, head, detail) = summarise(&[
+            js("Old", "a", Some(entry("Old", "a", "OK", 24 * 5))),
+            js("Ghost", "b", None),
+        ]);
+        assert!(matches!(p, Protection::AtRisk), "{p:?}");
+        assert!(head.contains("Ghost"), "{head}");
+        assert!(!detail.contains("fine"), "{detail}");
+
+        let (_, _, two) = summarise(&[
+            js("Fresh", "a", Some(entry("Fresh", "a", "OK", 1))),
+            js("Ghost", "b", None),
+            js("Ghost2", "c", None),
+        ]);
+        assert!(two.contains("2 jobs have never run"), "{two}");
+    }
+
+    /// Each job's status light follows the headline's own rules, in the same order.
+    #[test]
+    fn job_health_applies_the_headline_rules_per_job() {
+        assert_eq!(job_health(&js("J", "j", Some(entry("J", "j", "OK", 1)))), JobHealth::Ok);
+        assert_eq!(job_health(&js("J", "j", None)), JobHealth::NeverRun);
+        assert_eq!(
+            job_health(&js("J", "j", Some(entry("J", "j", "OK", STALE_AFTER_HOURS + 2)))),
+            JobHealth::Stale
+        );
+
+        // An unreadable timestamp cannot prove freshness.
+        let mut garbled = entry("J", "j", "OK", 1);
+        garbled.timestamp = "not a time".into();
+        assert_eq!(job_health(&js("J", "j", Some(garbled))), JobHealth::Stale);
+
+        // A missing source outranks a fresh run, exactly like the headline.
+        let mut missing = js("J", "j", Some(entry("J", "j", "OK", 1)));
+        missing.missing_sources = vec![r"D:\gone".into()];
+        assert_eq!(job_health(&missing), JobHealth::AtRisk);
+
+        let mut unplugged = js("J", "j", Some(entry("J", "j", "OK", 1)));
+        unplugged.volume =
+            ProbeOutcome::Unavailable { path: PathBuf::from(r"E:\B"), reason: "gone".into() };
+        assert_eq!(job_health(&unplugged), JobHealth::AtRisk);
+
+        // A network destination is not at risk by itself (F20).
+        let mut nas = js("J", "j", Some(entry("J", "j", "OK", 1)));
+        nas.volume = ProbeOutcome::Network { path: PathBuf::from(r"\\nas\b") };
+        assert_eq!(job_health(&nas), JobHealth::Ok);
+
+        // Disabled outranks everything: it is outside the protection math.
+        let mut off = missing.clone();
+        off.enabled = false;
+        assert_eq!(job_health(&off), JobHealth::Disabled);
+    }
+
+    /// `compute` fills the new card fields from the job, and the wire names are the
+    /// camelCase / kebab-case the UI's types.ts expects.
+    #[test]
+    fn compute_reports_presets_schedule_and_health_on_the_wire() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        let mut j = job_with(vec![], tmp.path().join("dest"));
+        j.presets = vec!["Desktop".into(), "Documents".into()];
+        j.schedule = Some(DailySchedule { hour: 6, minute: 30 });
+        cfg.jobs.push(j);
+
+        let status = compute(&cfg, &History::at(tmp.path().join("h.jsonl")));
+        let job = &status.jobs[0];
+        assert_eq!(job.source_count, 0);
+        assert_eq!(job.preset_count, 2, "a preset-only job must not read as backing up nothing");
+        assert_eq!(job.schedule, Some(DailySchedule { hour: 6, minute: 30 }));
+        assert_eq!(job.health, JobHealth::NeverRun);
+
+        let json = serde_json::to_value(job).unwrap();
+        assert_eq!(json["presetCount"], 2, "{json}");
+        assert_eq!(json["schedule"]["hour"], 6, "{json}");
+        assert_eq!(json["schedule"]["minute"], 30, "{json}");
+        assert_eq!(json["health"], "never-run", "{json}");
+        assert_eq!(serde_json::to_value(JobHealth::AtRisk).unwrap(), "at-risk");
     }
 
     /// F16/F62: a DISABLED stale job does not drag the headline down.
@@ -574,14 +773,28 @@ mod tests {
         )
         .unwrap();
 
-        let (count, incomplete, unreadable) = snapshot_counts(tmp.path());
+        let (count, incomplete, unreadable) = snapshot_counts(tmp.path(), "T");
         assert_eq!(count, 1, "manifest-backed only");
         assert_eq!(incomplete, 1);
         assert_eq!(unreadable, 1);
+        // Another job sharing this destination claims none of T's snapshots, but still
+        // sees the destination-wide damage signals.
+        assert_eq!(snapshot_counts(tmp.path(), "Other"), (0, 1, 1));
         // And a plain folder that merely contains a "snapshots" dir counts nothing.
         let plain = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(plain.path().join("snapshots/whatever")).unwrap();
-        assert_eq!(snapshot_counts(plain.path()), (0, 0, 0));
+        assert_eq!(snapshot_counts(plain.path(), "T"), (0, 0, 0));
+    }
+
+    /// Under an hour is "within the last hour", never "just now" -- a run 59 minutes ago
+    /// is not just now.
+    #[test]
+    fn a_fresh_headline_does_not_overstate_how_recent_it_is() {
+        let (p, head, _) = summarise(&[js("J", "j", Some(entry("J", "j", "OK", 0)))]);
+        assert!(matches!(p, Protection::Protected));
+        assert_eq!(head, "Backed up within the last hour");
+        let (_, two, _) = summarise(&[js("J", "j", Some(entry("J", "j", "OK", 2)))]);
+        assert_eq!(two, "Backed up 2 hours ago");
     }
 
     #[test]
@@ -608,8 +821,25 @@ mod tests {
         // F62: listed (marked disabled) so its backups stay browsable...
         assert_eq!(status.jobs.len(), 1);
         assert!(!status.jobs[0].enabled);
-        // ...but the protection math sees no enabled job.
+        // ...but the protection math sees no enabled job...
         assert!(matches!(status.protection, Protection::NoJobs));
+        // ...and the headline says so, instead of claiming nothing is configured.
+        assert!(status.headline.contains("disabled"), "{}", status.headline);
+        assert!(!status.headline.contains("No backups configured"), "{}", status.headline);
+    }
+
+    #[test]
+    fn all_disabled_headline_counts_the_jobs() {
+        let mut a = js("A", "a", None);
+        a.enabled = false;
+        let mut b = js("B", "b", None);
+        b.enabled = false;
+        let (p, head, detail) = summarise(&[a, b]);
+        assert!(matches!(p, Protection::NoJobs));
+        assert_eq!(head, "All 2 jobs are disabled");
+        assert!(detail.contains("Enable a job"), "{detail}");
+        let (_, empty, _) = summarise(&[]);
+        assert_eq!(empty, "No backups configured");
     }
 
     /// F41: a daily-scheduled job whose last protection is more than a day-plus-grace old

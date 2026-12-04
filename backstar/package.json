@@ -1,11 +1,12 @@
 {
   "name": "backstar",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test \"ui/tests/*.test.ts\"",
     "tauri": "tauri",
     "app": "tauri dev",
     "app:build": "tauri build"

@@ -26,7 +26,7 @@
 fn init_headless_logging() {
     let Ok(dir) = backstar_core::config::state_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("backstar-headless.log");
+    let path = dir.join(backstar_app_lib::HEADLESS_LOG_NAME);
 
     let over_cap = std::fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false);
     let file = if over_cap {

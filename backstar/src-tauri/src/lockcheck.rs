@@ -17,9 +17,12 @@ pub(crate) fn lock_prone_running(running_names: &[String]) -> Vec<String> {
         .iter()
         .filter(|key| {
             locking_processes(key).iter().any(|proc| {
-                running_names
-                    .iter()
-                    .any(|r| r.trim_end_matches(".exe").eq_ignore_ascii_case(proc))
+                running_names.iter().any(|r| {
+                    // Image names keep whatever case the file has on disk: strip the
+                    // extension case-insensitively too, or `FIREFOX.EXE` never matches.
+                    let lower = r.to_ascii_lowercase();
+                    lower.strip_suffix(".exe").unwrap_or(&lower).eq_ignore_ascii_case(proc)
+                })
             })
         })
         .map(|s| s.to_string())
@@ -87,6 +90,12 @@ mod tests {
 
         let running: Vec<String> = vec!["FIREFOX".into()];
         assert_eq!(lock_prone_running(&running), vec!["Firefox".to_string()]);
+
+        // The extension's case varies with the file on disk.
+        let running: Vec<String> = vec!["FIREFOX.EXE".into()];
+        assert_eq!(lock_prone_running(&running), vec!["Firefox".to_string()]);
+        let running: Vec<String> = vec!["Chrome.Exe".into()];
+        assert_eq!(lock_prone_running(&running), vec!["Chrome".to_string()]);
 
         let running: Vec<String> = vec!["explorer.exe".into()];
         assert!(lock_prone_running(&running).is_empty());

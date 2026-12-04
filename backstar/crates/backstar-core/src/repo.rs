@@ -311,9 +311,23 @@ impl Repo {
         ids
     }
 
-    /// The most recent snapshot, which is what a new run links unchanged files against.
+    /// The most recent snapshot directory at this destination, of ANY job. Not what a run
+    /// links against -- see [`Self::latest_snapshot_for_job`].
     pub fn latest_snapshot(&self) -> Option<String> {
         self.snapshot_ids().pop()
+    }
+
+    /// The newest snapshot THIS job made (its manifest names the job), with its manifest:
+    /// the only snapshot a
+    /// new run of the job may hardlink unchanged files from (F6).
+    ///
+    /// Picking the destination's newest snapshot of any job instead made every run that
+    /// followed another job's run at a shared destination see a foreign parent, refuse to
+    /// link (correctly), and copy everything: correct bytes, but each such snapshot cost
+    /// its full size. Manifest-less and unreadable snapshots never qualify -- nothing
+    /// proves whose they are, so they were never linkable anyway.
+    pub fn latest_snapshot_for_job(&self, job_name: &str) -> Option<SnapshotManifest> {
+        self.list_snapshots_full().manifests.into_iter().rev().find(|m| m.job == job_name)
     }
 
     /// Reserve an unused snapshot id for a run starting at `ts`, ATOMICALLY: the
