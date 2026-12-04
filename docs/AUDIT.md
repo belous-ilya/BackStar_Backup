@@ -133,6 +133,20 @@ Produced by a 7-pass deep review (engine, I/O paths, guards/tests, Tauri shell, 
 - **MT9** Unreadable source → Partial, and mirror refuses to delete (F1).
 - **MT10** Hardlink parent source-mismatch falls back to copy (F6); cancelled run leaves no history-counted protection (F17).
 
+## Post-audit findings (2026-12-04, HUD redesign and end-to-end runs)
+
+Found while redesigning the UI, running real backups through the headless (Task Scheduler) path against an isolated state dir, and rendering every screen with that real data.
+
+- **G1** Hardlink parent was the destination's newest snapshot of ANY job (`engine.rs`, `repo.rs`): with two jobs sharing a destination, a run that followed the other job's run saw a foreign parent, refused to link (F6, correctly) and copied everything — 40 MB rewritten for one changed file. Fix: `Repo::latest_snapshot_for_job`; regression test runs A, B, A.
+- **G2** Card snapshot counts were destination-wide (`status.rs`): a job with 1 snapshot showed 4 at a shared destination. Fix: count the job's own manifests; leftovers and damaged records stay destination-wide.
+- **G3** App restore required the manifest even for a custom-folder restore (`restore_cmd.rs`), so the damaged and manifest-less snapshots the browser lists as browsable (F19/F35) could never be restored — the app half of F24.
+- **G4** Headline said "Every other configured job is fine" / "The other jobs are fine" without having checked them (a lone job; several stale jobs) and "No backups configured" when jobs existed but were all disabled (`status.rs`).
+- **G5** Lock-prone browser check stripped `.exe` case-sensitively (`lockcheck.rs`): `FIREFOX.EXE` never warned.
+- **G6** Five core tests compared engine output with raw `tempfile` paths; with an 8.3 `%TEMP%` (dev boxes, GitHub runners) they failed while the engine was right. Fix: `test_root` helper.
+- **G7** Updater endpoint named the pre-rename GitHub account (`tauri.conf.json`), working only through GitHub's rename redirect.
+- **G8** Gaps with no screen: retention (`keepSnapshots`) editable only by hand in config.json; `probe_volume` and `running_job` never called (a reloaded window lost a run in progress). Fix: Settings view, live drive check in the job editor, reattach on reload.
+- **G9** UI: unlayered component CSS overrode Tailwind utilities; an ended run kept the app "busy" until Done; Activity offered "Open snapshot" for pruned snapshots; sub-second runs read "0s"; tooltip text inside headings joined the heading's accessible name.
+
 ## Fix log
 
 | Wave | Findings | Status |
@@ -149,3 +163,4 @@ Produced by a 7-pass deep review (engine, I/O paths, guards/tests, Tauri shell, 
 | D1 UI core | F2 (UI), F25, F26, F44, F54 (UI), F55, F64, L7–L9, L12–L18 | done (2026-09-22) |
 | D2 UI views | F27, F56–F63, F22 (UI), L10, L11 | done (2026-09-22) |
 | E integration + docs | L11 (exclude-constant dedup), restore-dialog file dates, README, build/test verification, final report | done (2026-09-22) |
+| F HUD redesign + E2E | G1–G9 | done (2026-12-04) |
