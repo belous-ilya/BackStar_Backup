@@ -27,35 +27,42 @@ Rather than patch around a WinForms timer parsing `robocopy.exe`'s stdout, BackS
 
 ## Features
 
-**Snapshots**
+### Snapshots
+
 - Versioned, point-in-time backups. Every run creates a new, complete snapshot.
 - Unchanged files are hardlinked, not recopied — N snapshots cost roughly one snapshot's worth of disk, on any filesystem that supports hardlinks.
 - Verified, not assumed: every copied file is BLAKE3-hashed as it is written, then re-read and compared once the copy phase finishes. A mismatch counts as a failed file — a run never reports a clean success over a bad copy.
 - Retention you control. Each job keeps its newest 30 snapshots by default and prunes its own older ones — only after a successful run, never on a failed or cancelled one, and never another job's snapshots at a shared destination. Set `keepSnapshots` to `null` in the config file to keep everything.
 - Every snapshot records the original location of everything in it, in its own manifest inside the repository, so "restore to where it came from" needs no state from the app that took the backup.
 
-**Live Sync (Mirror mode)**
+### Live Sync (Mirror mode)
+
 - A real mirror — the destination ends up matching the source exactly, deletions included. But deletions never run first: they are staged into a `.backstar-trash-<run>` folder at the destination and purged only once the copies have succeeded (any leftover trash is cleaned at the start of the next run), so an interrupted sync can't leave the destination missing files it held before.
 - Interactive runs are always previewed first: BackStar walks both trees and shows the real add/update/delete counts before you confirm — Cancel is the default and the focused control, so a stray Enter can never trigger a sync, from the Home screen or the Jobs screen alike. Files that appear at the destination between preview and run abort the run back to the preview instead of being deleted unreviewed.
 - Refuses to mirror into a snapshot repository — mixing the two modes at one destination would delete backup history, not create a backup.
 
-**Recovery that doesn't depend on BackStar**
+### Recovery that doesn't depend on BackStar
+
 - Every backup destination is self-describing: a `.backstar/` repository folder with plain, browsable snapshot directories underneath. Explorer alone can recover files with no software at all.
 - Each run also refreshes a portable `BackStar-Restore.exe` inside the destination itself — a standalone, read-only CLI tool with no backup capability, compiled without write paths except an explicit restore. Your backups don't need the main app installed anywhere to come back from. It confirms before overwriting a destination file newer than the snapshot copy (`--yes` answers yes up front; without a terminal to ask on, it refuses rather than guesses), and its exit codes are a contract: `0` success, `1` failure or partial restore, `2` usage error.
 - Destinations are identified by volume GUID, not drive letter — plugging your backup drive in as `E:` instead of `D:` doesn't strand it.
 
-**System presets**
+### System presets
+
 - One-click sources for Desktop, Documents, Pictures, Downloads, and App Settings (`%AppData%\Roaming`) — resolved through the real Windows *Known Folder* API, not a hardcoded path, so a relocated Downloads folder is found correctly instead of silently backing up an empty stub.
 
-**Updates**
+### Updates
+
 - Checks GitHub Releases for a newer version on startup, and on demand from the sidebar's "Check for updates". Downloads with progress shown, then closes and restarts into the new version — jobs, config, and history are untouched. Update packages are signed; the app verifies the signature against a public key baked in at build time before installing anything, and an offline or failed check never interrupts the app.
 
-**Unattended and background-friendly**
+### Unattended and background-friendly
+
 - Once-a-day scheduling per job, wired straight into Windows Task Scheduler with `StartWhenAvailable` — a run missed because the machine was off or asleep catches up the next time it's awake. If Windows refuses a schedule change, the app says so instead of showing you a schedule that doesn't exist.
 - Lives in the system tray. Minimizing tucks it away; closing the window mid-run hides it to the tray and lets the run finish, while closing it with nothing running exits. The tray's Exit item won't kill a run in progress — it shows the window (and its Cancel button) instead.
 - Single-instance enforced at the OS level — a second launch focuses the existing window instead of racing it for the same destination — and a lock file inside each destination keeps a scheduled run and an interactive one from ever writing the same backup at once.
 
-**Safety by construction, not by convention**
+### Safety by construction, not by convention
+
 - Every copy lands via a temp file and an atomic rename — an interrupted process can leave a stray temp file, never a corrupted snapshot.
 - Destination-safety guards canonicalise both source and destination (expanding 8.3 short names, environment variables, and symlinks) before any destructive check runs, and fail *closed* — an unresolvable path is refused, not allowed through.
 - Exclusion rules match case-insensitively, the way NTFS does, and are rooted against both the source and destination side, closing a bug class where an exclude only worked from one direction.
