@@ -58,7 +58,7 @@ function StatusHero({ status, onOpenJobs }: { status: AppStatus; onOpenJobs: () 
                     "--"
                   )}
                 </div>
-                <div className="hud-label mt-1.5">{enabled.length ? "Protected" : "No active jobs"}</div>
+                <div className="hud-label mt-1.5">{enabled.length ? "Protected" : "None active"}</div>
               </div>
             </Ring>
           </div>
@@ -96,9 +96,11 @@ function StatusHero({ status, onOpenJobs }: { status: AppStatus; onOpenJobs: () 
               label="Enabled jobs"
               value={enabled.length.toLocaleString()}
               sub={
-                status.jobs.length > enabled.length
-                  ? `${status.jobs.length - enabled.length} disabled`
-                  : "all active"
+                status.jobs.length === 0
+                  ? "none set up yet"
+                  : status.jobs.length > enabled.length
+                    ? `${status.jobs.length - enabled.length} disabled`
+                    : "all active"
               }
               tip="Jobs that are switched on. Disabled jobs never run and are left out of the status, but their backups stay browsable."
             />
