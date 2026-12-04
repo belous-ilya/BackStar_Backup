@@ -149,6 +149,32 @@ fn upsert_job(cfg: &mut Config, mut job: backstar_core::config::Job) -> backstar
     job
 }
 
+/// Two destination spellings that name the same folder: Windows paths compare
+/// case-insensitively, either slash, with or without a trailing separator.
+fn same_dest(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// The server decides a saved job's portable destination record, never the client.
+///
+/// `resolve_dest` PREFERS that record whenever its volume is mounted, and a run only
+/// backfills a missing one. So a record carried over a destination edit kept every run --
+/// scheduled ones included -- writing to the OLD folder while the old drive stayed plugged
+/// in, with nothing on screen saying so. The rule: the stored record survives only when the
+/// destination is unchanged; any other save (an edited destination, a new job, a client
+/// sending a record of its own) clears it, and the next successful run captures the new one.
+fn reconcile_portable_dest(cfg: &Config, job: &mut Job) {
+    job.dest_portable = cfg
+        .jobs
+        .iter()
+        .find(|stored| !job.id.trim().is_empty() && stored.id == job.id)
+        .filter(|stored| same_dest(&stored.dest, &job.dest))
+        .and_then(|stored| stored.dest_portable.clone());
+}
+
 fn remove_job(cfg: &mut Config, job_id: &str) -> Result<(), String> {
     let before = cfg.jobs.len();
     cfg.jobs.retain(|j| j.id != job_id);
@@ -228,10 +254,11 @@ pub struct SaveJobResponse {
 #[tauri::command(async)]
 fn save_job(
     state: tauri::State<'_, AppState>,
-    job: backstar_core::config::Job,
+    mut job: backstar_core::config::Job,
 ) -> CmdResult<SaveJobResponse> {
     let mut cfg = load_config()?;
     validate_job(&cfg, &job)?;
+    reconcile_portable_dest(&cfg, &mut job);
     let saved = upsert_job(&mut cfg, job);
     let path = Config::path().map_err(|e| e.to_string())?;
     cfg.save_to(&path).map_err(|e| e.to_string())?;
@@ -975,6 +1002,45 @@ mod tests {
         let b = upsert_job(&mut cfg, bare_job("B"));
         assert_ne!(a.id, b.id);
         assert_eq!(cfg.jobs.len(), 2);
+    }
+
+    fn portable(guid: &str) -> backstar_core::volume::PortableDest {
+        backstar_core::volume::PortableDest {
+            volume_guid_path: format!(r"\\?\Volume{{{guid}}}\"),
+            relative: PathBuf::from("Backups"),
+        }
+    }
+
+    /// Found in review: an edited destination kept the OLD drive's portable record, and
+    /// `resolve_dest` prefers that record while its volume is mounted -- so every run kept
+    /// writing to the old folder. The record survives only an unchanged destination.
+    #[test]
+    fn a_destination_edit_drops_the_old_drive_record() {
+        let mut cfg = Config::default();
+        let mut stored = bare_job("Projects");
+        stored.sources = vec![PathBuf::from(r"D:\src")];
+        stored.dest = PathBuf::from(r"E:\Backups");
+        stored.dest_portable = Some(portable("old-e-drive"));
+        let stored = upsert_job(&mut cfg, stored);
+
+        // The client sends the stored record back unchanged, with a NEW destination.
+        let mut edited = stored.clone();
+        edited.dest = PathBuf::from(r"F:\New");
+        reconcile_portable_dest(&cfg, &mut edited);
+        assert_eq!(edited.dest_portable, None, "a new destination must not resolve to the old drive");
+
+        // The same folder, spelled differently, keeps the record.
+        let mut respelled = stored.clone();
+        respelled.dest = PathBuf::from("e:/backups/");
+        respelled.dest_portable = None; // even if the client dropped it
+        reconcile_portable_dest(&cfg, &mut respelled);
+        assert_eq!(respelled.dest_portable, Some(portable("old-e-drive")));
+
+        // A client cannot inject a record: a new job starts with none.
+        let mut fresh = bare_job("Other");
+        fresh.dest_portable = Some(portable("injected"));
+        reconcile_portable_dest(&cfg, &mut fresh);
+        assert_eq!(fresh.dest_portable, None);
     }
 
     #[test]

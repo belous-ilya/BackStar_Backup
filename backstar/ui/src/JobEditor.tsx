@@ -449,9 +449,11 @@ export function JobEditor({
       name: trimmedName,
       sources,
       dest,
-      // Round-tripped, never reconstructed: editing a job must not wipe out a portable
-      // destination record a previous run already backfilled.
-      destPortable: initial?.destPortable ?? null,
+      // Kept only while the destination is unchanged: runs PREFER this record, so carrying
+      // it over a destination edit would keep writing to the old drive. (The backend
+      // enforces the same rule in `save_job`; this keeps the request honest too.)
+      destPortable:
+        initial && normalizePath(dest) === normalizePath(initial.dest) ? initial.destPortable : null,
       kind,
       // Excludes round-trip unchanged when the stored rules are custom and untouched
       // (F59) -- or when the canonical sets failed to load, in which case rebuilding
