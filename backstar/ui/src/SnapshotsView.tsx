@@ -318,6 +318,7 @@ function SnapshotNode({
   title,
   meta,
   badge,
+  madeBy,
   onClick,
   tip,
 }: {
@@ -326,6 +327,8 @@ function SnapshotNode({
   title: string;
   meta: string;
   badge: string;
+  /** Set when another job name made this snapshot (a shared destination, or a rename). */
+  madeBy?: string;
   onClick: () => void;
   tip: string;
 }) {
@@ -354,6 +357,11 @@ function SnapshotNode({
             <span className="mt-0.5 block truncate text-[11.5px]" style={{ color: "var(--c-text-faint)" }}>
               {meta}
             </span>
+            {madeBy && (
+              <span className="mt-1 block truncate text-[11px]" style={{ color: "var(--c-violet)" }}>
+                made by “{madeBy}”
+              </span>
+            )}
           </span>
         </button>
       </Tip>
@@ -594,6 +602,9 @@ export function SnapshotsView({
             <ul className="relative">
               {listing?.manifests.map((s) => {
                 const o = outcomeLabel(s.outcome);
+                // Everything at the destination is listed -- hiding a renamed job's older
+                // snapshots would look like data loss -- but another job's are labelled.
+                const madeBy = activeJob && s.job !== activeJob.jobName ? s.job : undefined;
                 return (
                   <SnapshotNode
                     key={s.id}
@@ -602,7 +613,12 @@ export function SnapshotsView({
                     title={relativeTime(s.finished)}
                     meta={`${dateTime(s.finished)} · ${(s.filesCopied + s.filesLinked).toLocaleString()} files · ${human(s.bytesCopied + s.bytesLinked)}`}
                     badge={o.badge}
-                    tip={`${o.text}. Open it to browse its files and restore any of them.`}
+                    madeBy={madeBy}
+                    tip={
+                      madeBy
+                        ? `${o.text}. Made by "${madeBy}" — another job that writes to the same destination, or this job under an earlier name. It is listed so nothing at the destination is hidden; you can still browse and restore from it.`
+                        : `${o.text}. Open it to browse its files and restore any of them.`
+                    }
                     onClick={() => selectSnapshot(s.id)}
                   />
                 );

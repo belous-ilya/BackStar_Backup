@@ -139,7 +139,7 @@ export interface JobStatus {
   lastRun: HistoryEntry | null;
   /** The latest attempt of any outcome: when newer than `lastRun`, the last run failed. */
   lastAttempt: HistoryEntry | null;
-  /** Manifest-backed snapshots only. */
+  /** This job's own manifest-backed snapshots (not other jobs' at a shared destination). */
   snapshotCount: number;
   /** An interrupted run's manifest-less leftovers (pruned by the next run). */
   incompleteSnapshots: number;

@@ -64,7 +64,8 @@ pub struct JobStatus {
     /// The latest attempt regardless of outcome (F17): when this is newer than
     /// `last_run`, the card must say the last run failed or was cancelled.
     pub last_attempt: Option<HistoryEntry>,
-    /// Manifest-backed snapshots only (F47).
+    /// This job's own manifest-backed snapshots (F47), not those of other jobs that share
+    /// its destination.
     pub snapshot_count: usize,
     /// Manifest-less dirs (an interrupted run's leftovers, pruned by the next run) --
     /// counted as their own signal, never as backups (F47).
@@ -137,12 +138,18 @@ pub struct AppStatus {
 
 /// Snapshot counts for the status surface (F47): manifest-backed only, with the
 /// interrupted-run leftovers and damaged manifests counted as their own signals.
-fn snapshot_counts(dest: &Path) -> (usize, usize, usize) {
+///
+/// The complete count is THIS job's own snapshots (its manifests name it), so two jobs
+/// sharing a destination do not each claim the other's -- the same per-job rule
+/// retention prunes by. Leftovers and damaged records cannot be attributed to a job, so
+/// they stay destination-wide: a warning about them is worth seeing on every job there.
+fn snapshot_counts(dest: &Path, job_name: &str) -> (usize, usize, usize) {
     let Ok(repo) = backstar_core::repo::Repo::open(dest) else {
         return (0, 0, 0);
     };
     let listing = repo.list_snapshots_full();
-    (listing.manifests.len(), listing.incomplete.len(), listing.unreadable.len())
+    let own = listing.manifests.iter().filter(|m| m.job == job_name).count();
+    (own, listing.incomplete.len(), listing.unreadable.len())
 }
 
 /// Whether two paths live on the same volume, compared by serial number rather than by
@@ -214,7 +221,7 @@ pub fn compute(cfg: &Config, history: &History) -> AppStatus {
             let volume = volume::probe_destination(&dest);
             let same_vol = job.sources.iter().any(|s| same_volume(s, &dest));
             let (snapshot_count, incomplete_snapshots, unreadable_snapshots) =
-                snapshot_counts(&dest);
+                snapshot_counts(&dest, &job.name);
 
             // F41: a scheduled job whose last protection is older than the interval plus
             // grace missed a fire (the machine was off, or the task never existed).
@@ -764,14 +771,17 @@ mod tests {
         )
         .unwrap();
 
-        let (count, incomplete, unreadable) = snapshot_counts(tmp.path());
+        let (count, incomplete, unreadable) = snapshot_counts(tmp.path(), "T");
         assert_eq!(count, 1, "manifest-backed only");
         assert_eq!(incomplete, 1);
         assert_eq!(unreadable, 1);
+        // Another job sharing this destination claims none of T's snapshots, but still
+        // sees the destination-wide damage signals.
+        assert_eq!(snapshot_counts(tmp.path(), "Other"), (0, 1, 1));
         // And a plain folder that merely contains a "snapshots" dir counts nothing.
         let plain = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(plain.path().join("snapshots/whatever")).unwrap();
-        assert_eq!(snapshot_counts(plain.path()), (0, 0, 0));
+        assert_eq!(snapshot_counts(plain.path(), "T"), (0, 0, 0));
     }
 
     #[test]

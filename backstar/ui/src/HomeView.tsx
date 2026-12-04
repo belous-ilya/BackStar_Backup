@@ -17,18 +17,9 @@ import {
 import { MirrorConfirm } from "./MirrorConfirm";
 import { EmptyState, Icon, Led, Panel, Ring, SectionHeader, Stat, Tag, Tip } from "./hud";
 
-/** Snapshot counts are per destination, and two jobs may share one: count each once. */
+/** Each job counts only its own snapshots, so a plain sum never double-counts. */
 function totalSnapshots(jobs: JobStatus[]): number {
-  const seen = new Set<string>();
-  let total = 0;
-  for (const j of jobs) {
-    if (j.kind !== "snapshot") continue;
-    const key = j.dest.trim().toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    total += j.snapshotCount;
-  }
-  return total;
+  return jobs.reduce((sum, j) => sum + (j.kind === "snapshot" ? j.snapshotCount : 0), 0);
 }
 
 /** The integrity core: the overall verdict, stated plainly, with its supporting readouts. */
@@ -115,7 +106,7 @@ function StatusHero({ status, onOpenJobs }: { status: AppStatus; onOpenJobs: () 
               label="Snapshots"
               value={snapshots.toLocaleString()}
               sub="stored"
-              tip="Complete snapshots stored at your snapshot jobs' destinations. Each is a full point-in-time copy you can browse and restore from in Snapshots."
+              tip="Complete snapshots your snapshot jobs have made that are still stored. Each is a full point-in-time copy you can browse and restore from in Snapshots."
             />
             <Stat
               label="Last backup"
@@ -306,7 +297,7 @@ function JobCard({
           <>
             <dt className="hud-label pt-0.5">Snapshots</dt>
             <dd>
-              <Tip tip="Complete snapshots stored at this job's destination. If several jobs share a destination, this counts all of them.">
+              <Tip tip="Complete snapshots this job has made that are still stored. Retention (in Settings) decides how many are kept.">
                 <span tabIndex={0}>{job.snapshotCount.toLocaleString()}</span>
               </Tip>
               {job.incompleteSnapshots > 0 && (
