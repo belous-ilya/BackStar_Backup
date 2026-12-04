@@ -479,6 +479,7 @@ export default function App() {
                   onBrowse={(j) => go("snapshots", { snapJob: j.jobId })}
                   onEdit={(j) => go("jobs", { editJob: j.jobId })}
                   onNewJob={() => go("jobs", { editJob: "new" })}
+                  onOpenJobs={() => go("jobs")}
                 />
               )}
 

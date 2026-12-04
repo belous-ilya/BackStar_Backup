@@ -32,7 +32,7 @@ function totalSnapshots(jobs: JobStatus[]): number {
 }
 
 /** The integrity core: the overall verdict, stated plainly, with its supporting readouts. */
-function StatusHero({ status, onNewJob }: { status: AppStatus; onNewJob: () => void }) {
+function StatusHero({ status, onOpenJobs }: { status: AppStatus; onOpenJobs: () => void }) {
   const p = PROTECTION[status.protection];
   const enabled = status.jobs.filter((j) => j.enabled);
   const healthy = enabled.filter((j) => j.health === "ok").length;
@@ -67,7 +67,7 @@ function StatusHero({ status, onNewJob }: { status: AppStatus; onNewJob: () => v
                     "--"
                   )}
                 </div>
-                <div className="hud-label mt-1.5">Protected</div>
+                <div className="hud-label mt-1.5">{enabled.length ? "Protected" : "No active jobs"}</div>
               </div>
             </Ring>
           </div>
@@ -88,11 +88,13 @@ function StatusHero({ status, onNewJob }: { status: AppStatus; onNewJob: () => v
           <p className="mt-2 max-w-[62ch] text-[14px]" style={{ color: "var(--c-text-dim)" }}>
             {status.detail}
           </p>
-          {status.protection === "no-jobs" && (
-            <Tip tip="Open the job editor to choose folders to protect and where their backups go.">
-              <button type="button" className="btn btn-primary mt-4" onClick={onNewJob}>
-                <Icon name="plus" />
-                Create a job
+          {/* Jobs exist but all are switched off: the fix lives in Jobs. (With no jobs at
+              all, the empty state below carries the one "create" action.) */}
+          {status.protection === "no-jobs" && status.jobs.length > 0 && (
+            <Tip tip="Open the job list to switch a job back on.">
+              <button type="button" className="btn btn-primary mt-4" onClick={onOpenJobs}>
+                <Icon name="jobs" />
+                Open jobs
               </button>
             </Tip>
           )}
@@ -380,6 +382,7 @@ export function HomeView({
   onBrowse,
   onEdit,
   onNewJob,
+  onOpenJobs,
 }: {
   status: AppStatus;
   busy: boolean;
@@ -388,6 +391,7 @@ export function HomeView({
   onBrowse: (job: JobStatus) => void;
   onEdit: (job: JobStatus) => void;
   onNewJob: () => void;
+  onOpenJobs: () => void;
 }) {
   const [confirming, setConfirming] = useState<JobStatus | null>(null);
 
@@ -402,7 +406,7 @@ export function HomeView({
 
   return (
     <div className="flex flex-col gap-6">
-      <StatusHero status={status} onNewJob={onNewJob} />
+      <StatusHero status={status} onOpenJobs={onOpenJobs} />
 
       {confirming ? (
         <MirrorConfirm

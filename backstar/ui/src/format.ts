@@ -186,8 +186,8 @@ export const PROTECTION: Record<Protection, { tone: Tone; label: string; tip: st
   },
   "no-jobs": {
     tone: "neutral",
-    label: "Not set up",
-    tip: "There are no enabled jobs, so nothing is being backed up. Create a job to choose what to protect and where it goes.",
+    label: "Standing by",
+    tip: "There are no enabled jobs, so nothing is being backed up. Create a job, or enable one in Jobs, to start protecting your files.",
   },
 };
 

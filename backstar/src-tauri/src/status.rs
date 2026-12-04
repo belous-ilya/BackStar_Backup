@@ -271,13 +271,29 @@ pub fn compute(cfg: &Config, history: &History) -> AppStatus {
 /// job drags it down, by name -- never "the best job wins" wishful framing.
 fn summarise(jobs: &[JobStatus]) -> (Protection, String, String) {
     // Disabled jobs are listed for browsing (F62) but never enter the protection math.
+    let configured = jobs.len();
     let jobs: Vec<&JobStatus> = jobs.iter().filter(|j| j.enabled).collect();
     if jobs.is_empty() {
-        return (
-            Protection::NoJobs,
-            "No backups configured".into(),
-            "Add a job to choose what gets backed up and where it goes.".into(),
-        );
+        // "No backups configured" would be false with jobs on file: say what is true.
+        return if configured == 0 {
+            (
+                Protection::NoJobs,
+                "No backups configured".into(),
+                "Add a job to choose what gets backed up and where it goes.".into(),
+            )
+        } else {
+            (
+                Protection::NoJobs,
+                if configured == 1 {
+                    "The only job is disabled".into()
+                } else {
+                    format!("All {configured} jobs are disabled")
+                },
+                "Nothing is being backed up right now. Enable a job in Jobs to resume \
+                 protection; existing backups stay browsable in Snapshots."
+                    .into(),
+            )
+        };
     }
 
     let missing: usize = jobs.iter().map(|j| j.missing_sources.len()).sum();
@@ -782,8 +798,25 @@ mod tests {
         // F62: listed (marked disabled) so its backups stay browsable...
         assert_eq!(status.jobs.len(), 1);
         assert!(!status.jobs[0].enabled);
-        // ...but the protection math sees no enabled job.
+        // ...but the protection math sees no enabled job...
         assert!(matches!(status.protection, Protection::NoJobs));
+        // ...and the headline says so, instead of claiming nothing is configured.
+        assert!(status.headline.contains("disabled"), "{}", status.headline);
+        assert!(!status.headline.contains("No backups configured"), "{}", status.headline);
+    }
+
+    #[test]
+    fn all_disabled_headline_counts_the_jobs() {
+        let mut a = js("A", "a", None);
+        a.enabled = false;
+        let mut b = js("B", "b", None);
+        b.enabled = false;
+        let (p, head, detail) = summarise(&[a, b]);
+        assert!(matches!(p, Protection::NoJobs));
+        assert_eq!(head, "All 2 jobs are disabled");
+        assert!(detail.contains("Enable a job"), "{detail}");
+        let (_, empty, _) = summarise(&[]);
+        assert_eq!(empty, "No backups configured");
     }
 
     /// F41: a daily-scheduled job whose last protection is more than a day-plus-grace old
