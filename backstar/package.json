@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test \"ui/tests/*.test.ts\"",
     "tauri": "tauri",
     "app": "tauri dev",
     "app:build": "tauri build"

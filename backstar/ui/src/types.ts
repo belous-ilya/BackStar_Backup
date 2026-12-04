@@ -111,6 +111,12 @@ export interface HistoryEntry {
   outcome: string;
 }
 
+/**
+ * One job's own verdict, by the headline's rules (`job_health` in status.rs): the status
+ * light on its card. Mirrors `JobHealth`, kebab-case on the wire.
+ */
+export type JobHealth = "ok" | "stale" | "at-risk" | "never-run" | "disabled";
+
 /** Per-job protection state, computed in Rust so the UI never has to guess. */
 export interface JobStatus {
   jobId: string;
@@ -122,7 +128,13 @@ export interface JobStatus {
   dest: string;
   /** Sources that do not currently exist. A job with these is not protecting what you think. */
   missingSources: string[];
+  /** Custom source folders only; presets are counted in `presetCount`. */
   sourceCount: number;
+  /** System presets (Desktop, Documents, ...) the job includes. */
+  presetCount: number;
+  /** When the job runs unattended; `null` means by hand only. */
+  schedule: DailySchedule | null;
+  health: JobHealth;
   /** The latest run that counts as protection (never a Cancelled or Failed entry). */
   lastRun: HistoryEntry | null;
   /** The latest attempt of any outcome: when newer than `lastRun`, the last run failed. */
@@ -273,6 +285,24 @@ export interface SaveJobResponse {
 export interface RunHandle {
   label: string;
   started: boolean;
+}
+
+/** What kind of operation a run is. Mirrors `runner::RunKind`. */
+export type RunKind = "snapshot" | "mirror" | "restore";
+
+/** The `running_job` response: the operation in flight in this app process, if any. */
+export interface RunningInfo {
+  label: string;
+  kind: RunKind;
+}
+
+/** The `get_settings` / `set_keep_snapshots` response. Mirrors `SettingsDto` in lib.rs. */
+export interface Settings {
+  /** Keep-newest-N snapshots per job; `null` keeps every snapshot. */
+  keepSnapshots: number | null;
+  configPath: string;
+  historyPath: string;
+  headlessLogPath: string;
 }
 
 /** Totals for one completed job (or a whole run). Mirrors `backstar_core::events::JobStats`. */

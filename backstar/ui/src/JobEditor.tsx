@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 import type {
   DailySchedule,
   DefaultExcludes,
@@ -9,7 +9,10 @@ import type {
   JobKind,
   Preset,
   SaveJobResponse,
+  VolumeCapability,
 } from "./types";
+import { JOB_KIND, toneColor, volumeInfo } from "./format";
+import { ErrorText, HelpTip, Icon, Panel, SectionHeader, Tip, vars } from "./hud";
 
 /**
  * The canonical exclude sets are fetched from the engine via `default_excludes` (L11) --
@@ -95,37 +98,65 @@ function leafName(p: string): string {
   return n.split("\\").pop() ?? n;
 }
 
-function fieldLabel(children: React.ReactNode) {
+/** One numbered section of the editor. */
+function Section({
+  code,
+  title,
+  help,
+  right,
+  children,
+}: {
+  code: string;
+  title: string;
+  help: ReactNode;
+  right?: ReactNode;
+  children: ReactNode;
+}) {
   return (
-    <label
-      className="text-[12px] font-semibold uppercase tracking-[0.08em]"
-      style={{ color: "var(--c-text-faint)" }}
-    >
+    <section className="flex flex-col gap-3">
+      <SectionHeader code={code} title={title} help={help} right={right} />
       {children}
-    </label>
+    </section>
   );
 }
 
-function TextButton({
-  onClick,
-  children,
-  danger,
+/** A checkbox row with a title and a one-line explanation. */
+function Toggle({
+  checked,
+  onChange,
+  title,
+  detail,
+  tip,
+  inputRef,
 }: {
-  onClick: () => void;
-  children: React.ReactNode;
-  danger?: boolean;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  title: ReactNode;
+  detail?: ReactNode;
+  tip?: ReactNode;
+  inputRef?: (el: HTMLInputElement | null) => void;
 }) {
   return (
-    <button
-      onClick={onClick}
-      className="rounded-md px-2.5 py-1 text-[12px] font-medium"
-      style={{
-        background: "var(--c-surface-2)",
-        color: danger ? "var(--c-danger)" : "var(--c-text)",
-      }}
-    >
-      {children}
-    </button>
+    <label className="hud-option flex items-start gap-3">
+      <input
+        ref={inputRef}
+        type="checkbox"
+        className="mt-1 size-4 shrink-0"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-2 text-[13.5px] font-medium">
+          {title}
+          {tip && <HelpTip tip={tip} />}
+        </span>
+        {detail && (
+          <span className="mt-0.5 block text-[12px]" style={{ color: "var(--c-text-faint)" }}>
+            {detail}
+          </span>
+        )}
+      </span>
+    </label>
   );
 }
 
@@ -134,6 +165,7 @@ export function JobEditor({
   existingJobs,
   onSaved,
   onCancel,
+  onDirtyChange,
 }: {
   /** `null` means creating a new job. */
   initial: Job | null;
@@ -141,6 +173,8 @@ export function JobEditor({
   existingJobs: { id: string; name: string }[];
   onSaved: (job: Job) => void;
   onCancel: () => void;
+  /** Reports unsaved changes, so leaving the screen can ask before discarding them. */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [kind, setKind] = useState<JobKind>(initial?.kind ?? "snapshot");
@@ -167,6 +201,9 @@ export function JobEditor({
   const [presets, setPresets] = useState<Preset[] | null>(null);
   const [presetsError, setPresetsError] = useState<string | null>(null);
   const [lockProneRunning, setLockProneRunning] = useState<string[]>([]);
+  const [probe, setProbe] = useState<
+    { state: "idle" } | { state: "checking" } | { state: "ok"; vol: VolumeCapability } | { state: "error"; message: string }
+  >({ state: "idle" });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // F15 hand-off: the job saved but Task Scheduler said no. The user must be told plainly
@@ -211,7 +248,7 @@ export function JobEditor({
         // profile gets exactly that profile's combination; for a custom job this is only
         // the toggles' starting point for IF the user decides to change them -- the
         // stored rules are preserved until then (F59), so the overlap heuristic ("shares
-        // a dir name with the set") is enough.
+        // a dir name with the set") is enough. A new job starts with both off.
         if (initial) {
           const combo = PROFILE_COMBOS.find(([b, c]) =>
             matchesExcludeProfile(d, initial.excludes, b, c),
@@ -231,6 +268,8 @@ export function JobEditor({
   useEffect(() => {
     loadPresets();
     loadDefaultExcludes();
+    // Mount-only: both loaders are retried by hand from their error states.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // F27: which lock-prone preset apps are running right now. Refetched when the selection
@@ -249,16 +288,65 @@ export function JobEditor({
     };
   }, [presetSelectionKey]);
 
+  // The destination's drive, probed live: filesystem, hardlink support. Read-only; a
+  // failure only means no readout (a network path, or a drive that is not plugged in).
+  useEffect(() => {
+    if (!dest.trim()) {
+      setProbe({ state: "idle" });
+      return;
+    }
+    let cancelled = false;
+    setProbe({ state: "checking" });
+    invoke<VolumeCapability>("probe_volume", { path: dest })
+      .then((vol) => {
+        if (!cancelled) setProbe({ state: "ok", vol });
+      })
+      .catch((e) => {
+        if (!cancelled) setProbe({ state: "error", message: String(e) });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dest]);
+
+  // Unsaved-change tracking, reported up so leaving the screen can ask first.
+  const snapshotOfForm = JSON.stringify({
+    name: name.trim(),
+    kind,
+    sources,
+    dest,
+    gitGc,
+    enabled,
+    scheduled,
+    scheduleTime: scheduled ? scheduleTime : null,
+    presets: presetSelectionKey,
+    excludes: excludesTouched ? [skipBuild, skipCaches] : null,
+  });
+  const pristine = useRef(snapshotOfForm);
+  const dirty = snapshotOfForm !== pristine.current && savedWithScheduleError === null;
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+
   async function addSource() {
-    const picked = await open({ directory: true, multiple: false, title: "Add source folder" });
-    if (typeof picked === "string" && !sources.includes(picked)) {
-      setSources([...sources, picked]);
+    try {
+      const picked = await open({ directory: true, multiple: false, title: "Add a folder to back up" });
+      if (typeof picked === "string" && !sources.some((s) => normalizePath(s) === normalizePath(picked))) {
+        setSources([...sources, picked]);
+      }
+    } catch (e) {
+      setError(`Could not open the folder picker: ${String(e)}`);
     }
   }
 
   async function pickDest() {
-    const picked = await open({ directory: true, multiple: false, title: "Choose destination" });
-    if (typeof picked === "string") setDest(picked);
+    try {
+      const picked = await open({ directory: true, multiple: false, title: "Choose where backups go" });
+      if (typeof picked === "string") setDest(picked);
+    } catch (e) {
+      setError(`Could not open the folder picker: ${String(e)}`);
+    }
   }
 
   function togglePreset(key: string) {
@@ -266,6 +354,19 @@ export function JobEditor({
     if (next.has(key)) next.delete(key);
     else next.add(key);
     setSelectedPresets(next);
+  }
+
+  async function cancel() {
+    if (dirty) {
+      const discard = await ask("Discard your unsaved changes to this job?", {
+        title: "Unsaved changes",
+        kind: "warning",
+        okLabel: "Discard",
+        cancelLabel: "Keep editing",
+      });
+      if (!discard) return;
+    }
+    onCancel();
   }
 
   // ---- F57: client-side validation, computed live so the reason save is blocked is
@@ -326,16 +427,17 @@ export function JobEditor({
   if (defaultExcludes === null && initial === null) {
     validationErrors.push(
       excludesError
-        ? "The exclusion rules could not be loaded — retry above, then save."
+        ? "The exclusion rules could not be loaded — retry them in Filters, then save."
         : "Still loading the exclusion rules…",
     );
   }
 
-  const canSave =
-    trimmedName.length > 0 &&
-    dest.trim().length > 0 &&
-    (sources.length > 0 || selectedPresets.size > 0) &&
-    validationErrors.length === 0;
+  const missing: string[] = [];
+  if (!trimmedName) missing.push("a name");
+  if (sources.length === 0 && selectedPresets.size === 0) missing.push("at least one folder or preset");
+  if (!dest.trim()) missing.push("a destination");
+
+  const canSave = missing.length === 0 && validationErrors.length === 0;
 
   async function save() {
     if (!canSave) return;
@@ -379,25 +481,16 @@ export function JobEditor({
 
   if (savedWithScheduleError) {
     return (
-      <div
-        className="mx-auto flex max-w-[640px] flex-col gap-4 rounded-[var(--radius-card)] border p-6"
-        style={{
-          background: "var(--c-surface)",
-          borderColor: "color-mix(in srgb, var(--c-warn) 40%, var(--c-border))",
-        }}
-        role="alert"
-      >
-        <h1 className="text-[18px] font-semibold tracking-[-0.01em]" style={{ color: "var(--c-warn)" }}>
+      <Panel tone="warn" className="mx-auto flex max-w-180 flex-col gap-4 p-6" role="alert">
+        <SectionHeader code="!!" title="Schedule not applied" />
+        <h2 className="hud-title text-[20px]" style={{ color: "var(--c-warn)" }}>
           Saved, but it will not run on schedule
-        </h1>
+        </h2>
         <p className="text-[13px]" style={{ color: "var(--c-text-dim)" }}>
           The job &ldquo;{savedWithScheduleError.job.name}&rdquo; was saved and can be run by
           hand, but Windows Task Scheduler rejected the scheduled task:
         </p>
-        <p
-          className="selectable rounded-md px-3 py-2 font-mono text-[12px]"
-          style={{ background: "var(--c-surface-2)", color: "var(--c-text)" }}
-        >
+        <p className="hud-well selectable px-3 py-2 font-mono text-[12px]">
           {savedWithScheduleError.scheduleError}
         </p>
         <p className="text-[13px]" style={{ color: "var(--c-text-dim)" }}>
@@ -405,143 +498,168 @@ export function JobEditor({
         </p>
         <div>
           <button
+            type="button"
             onClick={() => onSaved(savedWithScheduleError.job)}
-            className="rounded-md px-4 py-2 text-[13px] font-medium"
-            style={{ background: "var(--c-accent)", color: "var(--c-on-accent)" }}
+            className="btn btn-primary"
           >
             Back to jobs
           </button>
         </div>
-      </div>
+      </Panel>
     );
   }
 
   const lockProneWarnings = lockProneRunning.filter((key) => selectedPresets.has(key));
+  const probeInfo = probe.state === "ok" ? volumeInfo({ kind: "local", ...probe.vol }, kind) : null;
 
   return (
-    <div
-      className="mx-auto flex max-w-[640px] flex-col gap-5 rounded-[var(--radius-card)] border p-6"
-      style={{ background: "var(--c-surface)" }}
-    >
-      <h1 className="text-[18px] font-semibold tracking-[-0.01em]">
-        {initial ? "Edit job" : "New job"}
-      </h1>
-
-      <div className="flex flex-col gap-1.5">
-        {fieldLabel("Name")}
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="Projects"
-          className="rounded-md border px-2.5 py-1.5 text-[13px]"
-          style={{ background: "var(--c-surface-2)", borderColor: "var(--c-border)" }}
-        />
+    <Panel className="mx-auto flex max-w-205 flex-col gap-7 p-6" aria-label={initial ? "Edit job" : "New job"}>
+      <div>
+        <div className="hud-label" style={{ color: "var(--c-accent)" }}>
+          {initial ? "Job configuration" : "New job"}
+        </div>
+        <h2 className="hud-title mt-1 text-[22px]">{initial ? initial.name : "Set up a backup job"}</h2>
+        <p className="mt-1 text-[13px]" style={{ color: "var(--c-text-dim)" }}>
+          Choose what to protect, where its backups go, and when it runs. Hover the
+          <Icon name="info" className="mx-1 inline size-3.5 align-[-2px]" />
+          icons for details on any setting.
+        </p>
       </div>
 
-      <div className="flex flex-col gap-1.5">
-        {fieldLabel("Type")}
-        <div className="flex gap-4 text-[13px]">
-          <label className="flex cursor-pointer items-center gap-2">
-            <input
-              type="radio"
-              name="job-kind"
-              checked={kind === "snapshot"}
-              onChange={() => setKind("snapshot")}
-            />
-            <span>
-              Snapshot
-              <span className="block text-[12px]" style={{ color: "var(--c-text-faint)" }}>
-                Versioned, never deletes
+      <Section
+        code="01"
+        title="Identity"
+        help="The job's name and what kind of copy it makes. The name appears on Home, in Activity and inside the backup folder; it must be unique."
+      >
+        <label className="flex flex-col gap-1.5">
+          <span className="hud-label">Name</span>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. Projects, Photos, Work documents"
+            className="hud-input"
+            maxLength={120}
+          />
+        </label>
+        <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Job type">
+          {(["snapshot", "mirror"] as const).map((k) => (
+            <label key={k} className="hud-option" style={vars({ "--opt": k === "mirror" ? "var(--c-danger)" : "var(--c-accent)" })}>
+              <input
+                type="radio"
+                name="job-kind"
+                className="sr-only"
+                checked={kind === k}
+                onChange={() => setKind(k)}
+              />
+              <span className="flex items-center gap-2">
+                <Icon name={k === "mirror" ? "sync" : "snapshots"} className="size-4" style={{ color: k === "mirror" ? "var(--c-danger)" : "var(--c-accent)" }} />
+                <span className="hud-title text-[14px]">{JOB_KIND[k].label}</span>
+                <span className="text-[12px]" style={{ color: k === "mirror" ? "var(--c-danger)" : "var(--c-text-faint)" }}>
+                  {k === "mirror" ? "— deletes at the destination" : "— versioned, recommended"}
+                </span>
               </span>
-            </span>
-          </label>
-          <label className="flex cursor-pointer items-center gap-2">
-            <input
-              type="radio"
-              name="job-kind"
-              checked={kind === "mirror"}
-              onChange={() => setKind("mirror")}
-            />
-            <span>
-              Mirror
-              <span className="block text-[12px]" style={{ color: "var(--c-danger)" }}>
-                Live sync — deletes at destination
+              <span className="mt-1.5 block text-[12px]" style={{ color: "var(--c-text-dim)" }}>
+                {JOB_KIND[k].tip}
               </span>
-            </span>
-          </label>
+            </label>
+          ))}
         </div>
-      </div>
+      </Section>
 
-      <div className="flex flex-col gap-1.5">
-        <div className="flex items-center justify-between">
-          {fieldLabel("Source folders")}
-          <TextButton onClick={addSource}>+ Add folder</TextButton>
-        </div>
+      <Section
+        code="02"
+        title="Sources"
+        help="The folders this job protects. Each folder becomes a subfolder of the same name inside every backup, so two folders with the same name cannot share a job. System presets find Windows' own folders even if you moved them."
+        right={
+          <Tip tip="Pick a folder to include in this job. You can add as many as you like.">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={addSource}>
+              <Icon name="plus" />
+              Add folder
+            </button>
+          </Tip>
+        }
+      >
         {sources.length === 0 ? (
-          <p className="text-[12.5px]" style={{ color: "var(--c-text-faint)" }}>
-            No custom folders — add one, or pick a system preset below.
+          <p className="hud-well px-3 py-2.5 text-[12.5px]" style={{ color: "var(--c-text-faint)" }}>
+            No folders yet — add one, or pick a system preset below.
           </p>
         ) : (
-          <ul className="flex flex-col gap-1">
+          <ul className="flex flex-col gap-1.5">
             {sources.map((s) => (
-              <li
-                key={s}
-                className="flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5"
-                style={{ background: "var(--c-surface-2)" }}
-              >
-                <span className="selectable truncate font-mono text-[12px]">{s}</span>
-                <TextButton danger onClick={() => setSources(sources.filter((x) => x !== s))}>
-                  Remove
-                </TextButton>
+              <li key={s} className="hud-well flex items-center justify-between gap-2 px-3 py-2">
+                <span className="flex min-w-0 items-center gap-2">
+                  <Icon name="folder" className="size-4 shrink-0" style={{ color: "var(--c-accent)" }} />
+                  <span className="selectable truncate font-mono text-[12px]" title={s}>
+                    {s}
+                  </span>
+                </span>
+                <Tip tip="Stop backing up this folder. Backups already made are not touched.">
+                  <button
+                    type="button"
+                    className="btn btn-ghost-danger btn-sm"
+                    onClick={() => setSources(sources.filter((x) => x !== s))}
+                    aria-label={`Remove ${s}`}
+                  >
+                    <Icon name="x" />
+                    Remove
+                  </button>
+                </Tip>
               </li>
             ))}
           </ul>
         )}
-      </div>
 
-      <div className="flex flex-col gap-1.5">
-        {fieldLabel("System presets")}
+        <div className="flex items-center gap-2">
+          <span className="hud-label">System presets</span>
+          <HelpTip tip="One-click Windows folders, found through Windows itself, so a Documents or Downloads folder you moved to another drive is still found. A preset that does not exist on this computer cannot be selected." />
+        </div>
         {presetsError ? (
-          <p className="text-[12.5px]" style={{ color: "var(--c-danger)" }} role="alert">
+          <ErrorText>
             Could not load presets: {presetsError}{" "}
-            <button
-              onClick={loadPresets}
-              className="font-medium underline"
-              style={{ color: "var(--c-accent)" }}
-            >
+            <button type="button" onClick={loadPresets} className="link-btn">
               Retry
             </button>
-          </p>
+          </ErrorText>
         ) : presets === null ? (
           <p className="text-[12.5px]" style={{ color: "var(--c-text-faint)" }}>
-            Loading…
+            Loading presets…
           </p>
         ) : (
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-3">
             {presets.map((p) => {
               const selected = selectedPresets.has(p.key);
               return (
-                <label
+                <Tip
                   key={p.key}
-                  className="flex items-center gap-2 text-[13px]"
-                  style={{ color: p.found ? "var(--c-text)" : "var(--c-text-faint)" }}
-                  title={p.found ? p.path ?? undefined : "Not found on this machine"}
+                  className="flex"
+                  tip={
+                    p.found
+                      ? `Back up ${p.label}: ${p.path}`
+                      : selected
+                        ? `${p.label} is not on this computer any more. Untick it to remove it from the job.`
+                        : `${p.label} was not found on this computer.`
+                  }
                 >
                   {/* F58: a vanished preset that IS selected must stay clickable -- it is
                       the only way to turn it off. Only unselected missing presets lock. */}
-                  <input
-                    type="checkbox"
-                    disabled={!p.found && !selected}
-                    checked={selected}
-                    onChange={() => togglePreset(p.key)}
-                  />
-                  {p.label}
-                  {!p.found && (
-                    <span className="text-[11px]">
-                      {selected ? " (folder not found — uncheck to remove)" : " (missing)"}
+                  <label className="hud-option flex w-full items-center gap-2 py-2">
+                    <input
+                      type="checkbox"
+                      className="size-4"
+                      disabled={!p.found && !selected}
+                      checked={selected}
+                      onChange={() => togglePreset(p.key)}
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-[13px]">{p.label}</span>
+                      {!p.found && (
+                        <span className="block text-[11px]" style={{ color: selected ? "var(--c-warn)" : "var(--c-text-faint)" }}>
+                          {selected ? "not found — untick to remove" : "not on this computer"}
+                        </span>
+                      )}
                     </span>
-                  )}
-                </label>
+                  </label>
+                </Tip>
               );
             })}
           </div>
@@ -551,156 +669,224 @@ export function JobEditor({
         {lockProneWarnings.map((key) => {
           const label = presets?.find((p) => p.key === key)?.label ?? key;
           return (
-            <p key={key} className="text-[12.5px]" style={{ color: "var(--c-warn)" }} role="status">
-              {label} is running — its database may be copied mid-write; close it first for a
-              clean backup.
+            <p key={key} className="flex items-start gap-2 text-[12.5px]" style={{ color: "var(--c-warn)" }} role="status">
+              <Icon name="alert" className="mt-0.5 size-3.5 shrink-0" />
+              {label} is running — its database may be copied mid-write. Close it before the backup
+              runs for a clean copy.
             </p>
           );
         })}
-      </div>
+      </Section>
 
-      <div className="flex flex-col gap-1.5">
-        <div className="flex items-center justify-between">
-          {fieldLabel("Destination")}
-          <TextButton onClick={pickDest}>Choose…</TextButton>
+      <Section
+        code="03"
+        title="Destination"
+        help="Where the backups are written: ideally a different physical drive from the sources, such as an external disk or a network share. BackStar remembers the drive itself, so it is still found if Windows gives it a different letter."
+        right={
+          <Tip tip="Pick the folder backups go into. It may be empty or a folder BackStar already uses.">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={pickDest}>
+              <Icon name="folder" />
+              {dest ? "Change…" : "Choose…"}
+            </button>
+          </Tip>
+        }
+      >
+        <div className="hud-well flex items-center gap-2 px-3 py-2.5">
+          <Icon name="drive" className="size-4 shrink-0" style={{ color: dest ? "var(--c-accent)" : "var(--c-text-faint)" }} />
+          <span
+            className="selectable min-w-0 flex-1 break-all font-mono text-[12px]"
+            style={{ color: dest ? "var(--c-text)" : "var(--c-text-faint)" }}
+          >
+            {dest || "Not set — choose a folder"}
+          </span>
         </div>
-        <p className="selectable font-mono text-[12px]" style={{ color: dest ? "var(--c-text)" : "var(--c-text-faint)" }}>
-          {dest || "Not set"}
-        </p>
-      </div>
-
-      <div className="flex flex-col gap-2 text-[13px]">
-        {excludesError ? (
-          <p className="text-[12.5px]" style={{ color: "var(--c-danger)" }} role="alert">
-            Could not load the exclusion rules: {excludesError}{" "}
-            <button
-              onClick={loadDefaultExcludes}
-              className="font-medium underline"
-              style={{ color: "var(--c-accent)" }}
+        {probe.state === "checking" && (
+          <p className="text-[12px]" style={{ color: "var(--c-text-faint)" }}>
+            Checking the drive…
+          </p>
+        )}
+        {probeInfo && (
+          <Tip tip={probeInfo.tip}>
+            <p
+              tabIndex={0}
+              className="flex items-center gap-2 text-[12.5px]"
+              style={{ color: probeInfo.tone === "neutral" ? "var(--c-text-dim)" : toneColor(probeInfo.tone) }}
             >
+              <Icon name={probeInfo.tone === "warn" ? "alert" : "check"} className="size-3.5" />
+              Drive {probe.state === "ok" ? probe.vol.root : ""} · {probeInfo.text}
+              {kind === "snapshot" && probe.state === "ok" && !probe.vol.hardLinks &&
+                " — every snapshot will use its full size"}
+            </p>
+          </Tip>
+        )}
+        {probe.state === "error" && (
+          <p className="text-[12px]" style={{ color: "var(--c-text-faint)" }}>
+            Drive check unavailable ({probe.message}). Network shares and drives that are not
+            connected cannot be checked; the job can still be saved.
+          </p>
+        )}
+      </Section>
+
+      <Section
+        code="04"
+        title="Filters"
+        help="What to leave out. Skipped items are never copied, which keeps backups smaller and faster. These rules come from BackStar's engine itself, so the editor always shows exactly what will be skipped."
+      >
+        {excludesError ? (
+          <ErrorText>
+            Could not load the exclusion rules: {excludesError}{" "}
+            <button type="button" onClick={loadDefaultExcludes} className="link-btn">
               Retry
             </button>
-            {initial && (
-              <span className="mt-1 block text-[12px]" style={{ color: "var(--c-text-faint)" }}>
-                Saving keeps this job's stored rules unchanged.
-              </span>
-            )}
-          </p>
+            {initial && <span className="mt-1 block">Saving keeps this job's stored rules unchanged.</span>}
+          </ErrorText>
         ) : defaultExcludes === null ? (
           <p className="text-[12.5px]" style={{ color: "var(--c-text-faint)" }}>
             Loading exclusion rules…
           </p>
         ) : (
-          <>
-            <label className="flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={customExcludes && !excludesTouched ? false : skipBuild}
-                ref={(el) => {
-                  // Custom rules in effect: the toggles do not describe them, so show it.
-                  if (el) el.indeterminate = customExcludes && !excludesTouched;
-                }}
-                onChange={(e) => {
-                  setSkipBuild(e.target.checked);
-                  setExcludesTouched(true);
-                }}
-              />
-              {/* Examples come from the fetched set itself (L11), not a hardcoded list. */}
-              Skip build/cache folders (
-              {defaultExcludes.project.dir_names.slice(0, 4).join(", ")}, …)
-            </label>
-            <label className="flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={customExcludes && !excludesTouched ? false : skipCaches}
-                ref={(el) => {
-                  if (el) el.indeterminate = customExcludes && !excludesTouched;
-                }}
-                onChange={(e) => {
-                  setSkipCaches(e.target.checked);
-                  setExcludesTouched(true);
-                }}
-              />
-              Skip browser caches and temp files (recommended with presets)
-            </label>
+          <div className="flex flex-col gap-2">
+            <Toggle
+              checked={customExcludes && !excludesTouched ? false : skipBuild}
+              inputRef={(el) => {
+                // Custom rules in effect: the toggles do not describe them, so show it.
+                if (el) el.indeterminate = customExcludes && !excludesTouched;
+              }}
+              onChange={(v) => {
+                setSkipBuild(v);
+                setExcludesTouched(true);
+              }}
+              title="Skip build and dependency folders"
+              detail={`${defaultExcludes.project.dir_names.slice(0, 5).join(", ")}, …`}
+              tip={
+                <>
+                  Folders that tools regenerate, which can be enormous: {defaultExcludes.project.dir_names.join(", ")}
+                  {defaultExcludes.project.dir_paths.length > 0 && <>, plus {defaultExcludes.project.dir_paths.join(", ")}</>}.
+                </>
+              }
+            />
+            <Toggle
+              checked={customExcludes && !excludesTouched ? false : skipCaches}
+              inputRef={(el) => {
+                if (el) el.indeterminate = customExcludes && !excludesTouched;
+              }}
+              onChange={(v) => {
+                setSkipCaches(v);
+                setExcludesTouched(true);
+              }}
+              title="Skip browser caches and temporary files"
+              detail="Recommended, especially with system presets"
+              tip={
+                <>
+                  Cache folders ({defaultExcludes.system.dir_names.slice(0, 8).join(", ")}
+                  {defaultExcludes.system.dir_names.length > 8 ? ", …" : ""}) and temporary files (
+                  {defaultExcludes.system.file_patterns.slice(0, 8).join(", ")}
+                  {defaultExcludes.system.file_patterns.length > 8 ? ", …" : ""}).
+                </>
+              }
+            />
             {customExcludes && !excludesTouched && (
-              <p className="text-[12px]" style={{ color: "var(--c-warn)" }}>
-                This job has custom exclusion rules that the toggles cannot represent — they are
-                kept unchanged unless you change a toggle, which replaces them with the standard
-                sets.
+              <p className="flex items-start gap-2 text-[12px]" style={{ color: "var(--c-warn)" }}>
+                <Icon name="info" className="mt-0.5 size-3.5 shrink-0" />
+                This job has custom exclusion rules that these switches cannot show. They are kept
+                as they are unless you change a switch, which replaces them with the standard sets.
               </p>
             )}
-          </>
+          </div>
         )}
         {kind === "snapshot" && (
-          <label className="flex cursor-pointer items-center gap-2">
-            <input type="checkbox" checked={gitGc} onChange={(e) => setGitGc(e.target.checked)} />
-            Run <code>git gc --auto</code> on git repositories before backing them up
-          </label>
-        )}
-        <label className="flex cursor-pointer items-center gap-2">
-          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-          Enabled
-        </label>
-      </div>
-
-      <div className="flex flex-col gap-1.5">
-        {fieldLabel("Schedule")}
-        <label className="flex cursor-pointer items-center gap-2 text-[13px]">
-          <input
-            type="checkbox"
-            checked={scheduled}
-            onChange={(e) => setScheduled(e.target.checked)}
+          <Toggle
+            checked={gitGc}
+            onChange={setGitGc}
+            title={
+              <>
+                Tidy git repositories first (<code className="font-mono text-[12px]">git gc --auto</code>)
+              </>
+            }
+            detail="Only for source folders that are git repositories"
+            tip="Before backing up a folder that is a git repository, run git's own housekeeping so the backup copies fewer, larger files. Needs git installed; if it is missing or fails, the backup still runs."
           />
-          Run automatically every day at
+        )}
+      </Section>
+
+      <Section
+        code="05"
+        title="Automation"
+        help="Whether the job is active and when it runs on its own. Scheduled runs use Windows Task Scheduler, so they happen even while BackStar is closed."
+      >
+        <Toggle
+          checked={enabled}
+          onChange={setEnabled}
+          title="Enabled"
+          detail={enabled ? "The job runs by hand and on its schedule" : "Switched off — it will not run, even on schedule"}
+          tip="A disabled job never runs and is left out of the overall status. Its existing backups stay browsable in Snapshots."
+        />
+        <div className="hud-option flex flex-wrap items-center gap-3">
+          <label className="flex cursor-pointer items-center gap-3">
+            <input
+              type="checkbox"
+              className="size-4"
+              checked={scheduled}
+              onChange={(e) => setScheduled(e.target.checked)}
+            />
+            <span className="text-[13.5px] font-medium">Run automatically every day at</span>
+          </label>
           <input
             type="time"
             value={scheduleTime}
             disabled={!scheduled}
             onChange={(e) => setScheduleTime(e.target.value)}
-            className="rounded-md border px-2 py-1 text-[13px] disabled:opacity-40"
-            style={{ background: "var(--c-surface-2)", borderColor: "var(--c-border)" }}
+            className="hud-input w-auto"
+            aria-label="Daily run time"
           />
-        </label>
-        <p className="text-[12px]" style={{ color: "var(--c-text-faint)" }}>
-          Runs via Windows Task Scheduler, even while BackStar is closed. A run missed because
-          the computer was off or asleep catches up when it is next awake.
-        </p>
-      </div>
+          <HelpTip tip="The job runs once a day at this local time through Windows Task Scheduler, even while BackStar is closed. If the computer is off or asleep then, the run happens as soon as it is next awake." />
+        </div>
+      </Section>
 
-      {validationErrors.length > 0 && (
-        <ul className="flex flex-col gap-1" role="alert">
+      {(missing.length > 0 || validationErrors.length > 0 || error) && (
+        <div className="flex flex-col gap-1.5">
+          {missing.length > 0 && (
+            <p className="flex items-center gap-2 text-[12.5px]" style={{ color: "var(--c-text-faint)" }}>
+              <Icon name="info" className="size-3.5" />
+              To save, add {missing.join(", ")}.
+            </p>
+          )}
           {validationErrors.map((v, i) => (
-            <li key={i} className="text-[12.5px]" style={{ color: "var(--c-danger)" }}>
-              {v}
-            </li>
+            <ErrorText key={i}>{v}</ErrorText>
           ))}
-        </ul>
+          {error && <ErrorText>{error}</ErrorText>}
+        </div>
       )}
 
-      {error && (
-        <p className="text-[13px]" style={{ color: "var(--c-danger)" }} role="alert">
-          {error}
-        </p>
-      )}
-
-      <div className="flex gap-2">
-        <button
-          onClick={onCancel}
-          className="rounded-md px-4 py-2 text-[13px] font-medium"
-          style={{ background: "var(--c-surface-2)", color: "var(--c-text-dim)" }}
+      <div className="hud-divider" />
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Tip tip={dirty ? "Leave without saving. You will be asked before your changes are discarded." : "Go back to the job list."}>
+          <button type="button" onClick={cancel} className="btn btn-ghost">
+            Cancel
+          </button>
+        </Tip>
+        <Tip
+          tip={
+            !canSave
+              ? missing.length > 0
+                ? `Add ${missing.join(", ")} to save.`
+                : "Fix the problems listed above to save."
+              : initial
+                ? "Save these settings. They apply from the job's next run; existing backups are not changed."
+                : "Create the job. It does not run until you start it or its schedule fires."
+          }
         >
-          Cancel
-        </button>
-        <button
-          onClick={save}
-          disabled={!canSave || saving}
-          className="rounded-md px-4 py-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
-          style={{ background: "var(--c-accent)", color: "var(--c-on-accent)" }}
-        >
-          {saving ? "Saving…" : "Save"}
-        </button>
+          <button
+            type="button"
+            onClick={save}
+            disabled={!canSave || saving}
+            className="btn btn-primary"
+          >
+            <Icon name="check" />
+            {saving ? "Saving…" : initial ? "Save changes" : "Create job"}
+          </button>
+        </Tip>
       </div>
-    </div>
+    </Panel>
   );
 }
