@@ -146,6 +146,7 @@ Found while redesigning the UI, running real backups through the headless (Task 
 - **G7** Updater endpoint named the pre-rename GitHub account (`tauri.conf.json`), working only through GitHub's rename redirect.
 - **G8** Gaps with no screen: retention (`keepSnapshots`) editable only by hand in config.json; `probe_volume` and `running_job` never called (a reloaded window lost a run in progress). Fix: Settings view, live drive check in the job editor, reattach on reload.
 - **G9** UI: unlayered component CSS overrode Tailwind utilities; an ended run kept the app "busy" until Done; Activity offered "Open snapshot" for pruned snapshots; sub-second runs read "0s"; tooltip text inside headings joined the heading's accessible name.
+- **G10** A destination edit kept the old drive's portable record (`JobEditor.tsx` sent it back; `save_job` stored it): `resolve_dest` prefers that record while its volume is mounted, so every run -- scheduled ones included -- kept writing to the OLD folder, and history recorded the new one. Reproduced end to end. Fix: `save_job` owns the record and keeps it only for an unchanged destination.
 
 ## Fix log
 
@@ -163,4 +164,4 @@ Found while redesigning the UI, running real backups through the headless (Task 
 | D1 UI core | F2 (UI), F25, F26, F44, F54 (UI), F55, F64, L7–L9, L12–L18 | done (2026-09-22) |
 | D2 UI views | F27, F56–F63, F22 (UI), L10, L11 | done (2026-09-22) |
 | E integration + docs | L11 (exclude-constant dedup), restore-dialog file dates, README, build/test verification, final report | done (2026-09-22) |
-| F HUD redesign + E2E | G1–G9 | done (2026-12-04) |
+| F HUD redesign + E2E | G1–G10 | done (2026-12-04) |
