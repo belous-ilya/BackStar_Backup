@@ -9,9 +9,9 @@ flowchart TB
     subgraph app["BackStar.exe (src-tauri)"]
         ui["React interface<br/>ui/src"]
         shell["Commands · runner · status<br/>scheduler · tray"]
-        ui <-- "Tauri commands<br/>+ event stream" --> shell
+        ui <-->|"Tauri commands + event stream"| shell
     end
-    sched["Windows Task Scheduler"] -- "BackStar.exe --headless --run-job id" --> shell
+    sched["Windows Task Scheduler"] -->|"BackStar.exe --headless --run-job id"| shell
     shell --> core["backstar-core<br/>the engine"]
     restore["BackStar-Restore.exe<br/>(src-restore, read-only)"] --> core
     core --> dest[("Backup destination<br/>.backstar/ · snapshots/ · BackStar-Restore.exe")]
