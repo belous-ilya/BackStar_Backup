@@ -30,7 +30,27 @@ pub struct Runner {
 
 struct Active {
     label: String,
+    kind: RunKind,
     cancel: Arc<AtomicBool>,
+}
+
+/// What kind of operation holds the slot. Recorded explicitly rather than inferred from
+/// the label: a window that reloads mid-run reattaches to it (`running_job`) and must
+/// frame it correctly, and a job may be named anything -- even "Restore: ...".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunKind {
+    Snapshot,
+    Mirror,
+    Restore,
+}
+
+/// The operation in flight, as `running_job` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningInfo {
+    pub label: String,
+    pub kind: RunKind,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -43,6 +63,15 @@ pub struct RunHandle {
 impl Runner {
     pub fn running_label(&self) -> Option<String> {
         self.inner.lock().ok()?.as_ref().map(|a| a.label.clone())
+    }
+
+    /// The operation in flight, if any: its label and kind.
+    pub fn running(&self) -> Option<RunningInfo> {
+        self.inner
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|a| RunningInfo { label: a.label.clone(), kind: a.kind })
     }
 
     /// Request that the current operation stop. Safe to call when nothing is running.
@@ -72,6 +101,7 @@ impl Runner {
     pub fn start<W, S>(
         &self,
         label: String,
+        kind: RunKind,
         work: W,
         sink: S,
         on_finished: impl FnOnce() + Send + 'static,
@@ -86,7 +116,7 @@ impl Runner {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
-        *guard = Some(Active { label: label.clone(), cancel: cancel.clone() });
+        *guard = Some(Active { label: label.clone(), kind, cancel: cancel.clone() });
         drop(guard);
 
         let slot = self.inner.clone();
@@ -205,6 +235,7 @@ mod tests {
         let label = job.name.clone();
         runner.start(
             label,
+            RunKind::Snapshot,
             move |cancel, emit| {
                 if let Err(e) = engine::run_job(&job, None, cancel, emit) {
                     emit(Event::RunDone {
@@ -316,7 +347,14 @@ mod tests {
         })
         .unwrap();
 
-        let restore_attempt = runner.start("Restore".into(), |_, _| {}, |_| {}, || {});
+        // While the backup holds the slot, reattaching sees exactly what is running.
+        assert_eq!(
+            runner.running(),
+            Some(RunningInfo { label: "Projects".into(), kind: RunKind::Snapshot })
+        );
+
+        let restore_attempt =
+            runner.start("Restore".into(), RunKind::Restore, |_, _| {}, |_| {}, || {});
         assert!(restore_attempt.is_err());
 
         done_rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
@@ -375,6 +413,19 @@ mod tests {
         let runner = Runner::default();
         assert!(!runner.cancel());
         assert_eq!(runner.running_label(), None);
+        assert_eq!(runner.running(), None);
+    }
+
+    /// The reattach contract: `running_job` serialises as `{ label, kind }` with the
+    /// camelCase kind names the UI's RunKind uses.
+    #[test]
+    fn running_info_serialises_for_the_reattaching_ui() {
+        let info = RunningInfo { label: "Restore: docs".into(), kind: RunKind::Restore };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["label"], "Restore: docs");
+        assert_eq!(json["kind"], "restore");
+        assert_eq!(serde_json::to_value(RunKind::Snapshot).unwrap(), "snapshot");
+        assert_eq!(serde_json::to_value(RunKind::Mirror).unwrap(), "mirror");
     }
 
     /// F18: a panic inside the work closure must not kill the process and must not wedge
@@ -390,6 +441,7 @@ mod tests {
         runner
             .start(
                 "Doomed".into(),
+                RunKind::Mirror,
                 move |_, _| panic!("boom in the work closure"),
                 move |ev| {
                     let _ = tx.send(ev);
@@ -416,7 +468,7 @@ mod tests {
         // And the runner is genuinely reusable afterwards.
         let (done2_tx, done2_rx) = mpsc::channel::<()>();
         runner
-            .start("Fine".into(), |_, _| {}, |_| {}, move || {
+            .start("Fine".into(), RunKind::Restore, |_, _| {}, |_| {}, move || {
                 let _ = done2_tx.send(());
             })
             .expect("a second run must start after a panicked one");

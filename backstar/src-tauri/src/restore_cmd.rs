@@ -14,7 +14,7 @@ use backstar_core::repo::{Repo, SnapshotEntry, SnapshotListing, SnapshotManifest
 use backstar_core::restore::OverwritePolicy;
 use serde::Deserialize;
 
-use crate::runner::{find_job, RunHandle, Runner};
+use crate::runner::{find_job, RunHandle, RunKind, Runner};
 use crate::CmdResult;
 
 /// Load the job and (maybe) its repository, distinguishing "no backups yet" from real
@@ -251,6 +251,7 @@ pub fn start_restore(
 
     runner.start(
         label,
+        RunKind::Restore,
         move |cancel, emit| {
             // F3: hold the repository's run lock for the restore's duration. Restore is
             // read-only on the repo, but it must not race a run's retention prune deleting
