@@ -69,6 +69,8 @@ Rather than patch around a WinForms timer parsing `robocopy.exe`'s stdout, BackS
 - The job editor checks the destination drive as you pick it (filesystem, hardlink support) and asks before discarding unsaved changes.
 - Settings for snapshot retention, update checks, and where BackStar keeps its own configuration, history and scheduled-run log.
 
+![The job editor with built-in help open over the Destination section](docs/screenshots/built-in-help.png)
+
 ### Updates
 
 - Checks GitHub Releases for a newer version on startup, and on demand from the sidebar's "Check for updates" or Settings. Downloads with progress shown, then closes and restarts into the new version — jobs, config, and history are untouched. Update packages are signed; the app verifies the signature against a public key baked in at build time before installing anything, and an offline or failed check never interrupts the app.
