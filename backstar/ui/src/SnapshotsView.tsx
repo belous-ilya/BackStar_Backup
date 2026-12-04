@@ -787,7 +787,12 @@ export function SnapshotsView({
                     isDir={restoring.isDir}
                     busy={busy}
                     onCancel={() => setRestoring(null)}
-                    onStart={onRestoreStarted}
+                    onStart={(title, start) => {
+                      // The form (and any overwrite confirmation) is spent once the
+                      // restore starts: it must not reappear, armed, after Done.
+                      setRestoring(null);
+                      onRestoreStarted(title, start);
+                    }}
                   />
                 </RevealOnMount>
               </div>

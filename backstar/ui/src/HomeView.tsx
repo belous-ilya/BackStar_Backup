@@ -300,7 +300,7 @@ function JobCard({
           <>
             <dt className="hud-label pt-0.5">Snapshots</dt>
             <dd>
-              <Tip tip="Complete snapshots this job has made that are still stored. Retention (in Settings) decides how many are kept.">
+              <Tip tip="Complete snapshots this job has made under its current name that are still stored; retention (in Settings) decides how many are kept. Snapshots made before a rename stay browsable in Snapshots, labelled with the old name.">
                 <span tabIndex={0}>{job.snapshotCount.toLocaleString()}</span>
               </Tip>
               {job.incompleteSnapshots > 0 && (

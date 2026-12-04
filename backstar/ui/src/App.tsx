@@ -214,8 +214,11 @@ export default function App() {
       if (!discard) return;
       setEditorDirty(false);
     }
+    // Leaving the run console for the view that is already underneath it is a return,
+    // not a fresh visit: no remount, so the place in that view (L17) survives.
+    const returning = consoleOpen && runningRef.current !== null && next === view && Object.keys(extra).length === 0;
     setView(next);
-    setIntent((i) => ({ seq: i.seq + 1, ...extra }));
+    if (!returning) setIntent((i) => ({ seq: i.seq + 1, ...extra }));
     setConsoleOpen(false);
     mainRef.current?.scrollTo({ top: 0 });
     // F26: views reflect facts on disk that other views change -- arriving re-reads them.

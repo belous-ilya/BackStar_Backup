@@ -352,7 +352,7 @@ export function RunPanel({
               {attached && (
                 <Tag
                   tone="neutral"
-                  tip="This window reloaded while the run was in progress, and reconnected to it. The run itself never stopped; progress before the reconnect is not shown here, and the full result is recorded in Activity."
+                  tip={`This window reloaded while the run was in progress, and reconnected to it. The run itself never stopped; progress before the reconnect is not shown here${kind === "restore" ? "." : ", and the full result is recorded in Activity."}`}
                 >
                   Reconnected
                 </Tag>
@@ -480,7 +480,9 @@ export function RunPanel({
                   )}
                   {unseenEnd && !outcome && (
                     <p className="mt-1 text-[13px]" style={{ color: "var(--c-text-dim)" }}>
-                      Its result was recorded — open Activity to see how it went.
+                      {kind === "restore"
+                        ? "Restores are not recorded in Activity — check the restore destination to confirm the files arrived."
+                        : "Its result was recorded — open Activity to see how it went."}
                     </p>
                   )}
                 </div>
@@ -615,7 +617,13 @@ export function RunPanel({
               </button>
             </Tip>
           ) : (
-            <Tip tip="Close this report and return to where you were. The result stays in Activity.">
+            <Tip
+              tip={
+                kind === "restore"
+                  ? "Close this report and return to where you were. Restores are not recorded in Activity, so note anything above you need."
+                  : "Close this report and return to where you were. The result stays in Activity."
+              }
+            >
               <button type="button" onClick={onFinished} className="btn btn-primary" autoFocus>
                 <Icon name="check" />
                 Done

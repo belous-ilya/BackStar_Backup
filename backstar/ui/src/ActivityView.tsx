@@ -24,7 +24,7 @@ function inFilter(category: HistoryCategory, f: Filter): boolean {
 }
 
 /** Whether a history entry's snapshot is still on disk, as far as this view could tell. */
-type SnapshotState = "exists" | "pruned" | "unknown";
+type SnapshotState = "exists" | "gone" | "unknown";
 
 function EntryRow({
   entry,
@@ -98,10 +98,10 @@ function EntryRow({
             </span>
           </Tip>
           {entry.snapshotId &&
-            (snapshotJobId && snapshotState === "pruned" ? (
-              <Tip tip="Removed since, by the snapshot retention setting (Settings → Snapshot retention). The newer snapshots that were kept still hold every file that had not changed.">
+            (snapshotJobId && snapshotState === "gone" ? (
+              <Tip tip="This snapshot is no longer at the destination. Most often the snapshot retention setting (Settings) removed it as one of the job's oldest; it may also have been deleted by hand. The snapshots that are kept still hold every file that had not changed.">
                 <span tabIndex={0} className="hud-label" style={{ color: "var(--c-text-faint)" }}>
-                  Snapshot pruned
+                  No longer stored
                 </span>
               </Tip>
             ) : snapshotJobId ? (
@@ -197,9 +197,13 @@ export function ActivityView({
 
   function snapshotStateFor(jobId: string | null, snapshotId: string | null): SnapshotState {
     if (!jobId || !snapshotId) return "unknown";
+    // An unplugged drive or a missing repository lists as EMPTY, not as an error: that is
+    // "cannot see", never "gone". Retention also always keeps at least one snapshot, so an
+    // empty listing never means everything was pruned.
+    if (jobs.find((j) => j.jobId === jobId)?.volume.kind === "unavailable") return "unknown";
     const set = onDisk.get(jobId);
-    if (!set) return "unknown";
-    return set.has(snapshotId) ? "exists" : "pruned";
+    if (!set || set.size === 0) return "unknown";
+    return set.has(snapshotId) ? "exists" : "gone";
   }
 
   /** The snapshot job an entry belongs to: by id, or by name for pre-id history lines. */

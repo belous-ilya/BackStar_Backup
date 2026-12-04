@@ -140,7 +140,7 @@ export const HEALTH: Record<JobHealth, { tone: Tone; label: string; tip: string 
   ok: {
     tone: "ok",
     label: "Protected",
-    tip: "Its last run succeeded within the last 48 hours, its source folders exist, and its destination is reachable.",
+    tip: "Its last run completed within the last 48 hours, its source folders exist, and its destination is reachable. A run that could not copy a few locked files still counts as completed; the card says how many failed.",
   },
   stale: {
     tone: "warn",
@@ -169,7 +169,7 @@ export const PROTECTION: Record<Protection, { tone: Tone; label: string; tip: st
   protected: {
     tone: "ok",
     label: "All jobs protected",
-    tip: "Every enabled job ran successfully within the last 48 hours, and every source and destination checks out.",
+    tip: "Every enabled job completed a run within the last 48 hours, and every source and destination checks out. Files a run could not copy are listed on that job's card and in Activity.",
   },
   stale: {
     tone: "warn",
