@@ -1,4 +1,5 @@
-//! System backup presets -- the well-known user folders offered on the System tab.
+//! System backup presets -- the well-known user folders offered as one-click sources in
+//! the job editor.
 //!
 //! Ported from `Get-SystemPresetDefinitions` (`app/BackStar.Config.ps1:80-120`).
 //!
