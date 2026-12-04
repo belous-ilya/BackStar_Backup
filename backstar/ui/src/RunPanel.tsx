@@ -295,7 +295,13 @@ export function RunPanel({
     onSummary?.({ phase, pct });
   }, [phase, pct, onSummary]);
 
-  const elapsed = now - startedAt.current;
+  // Once the run reports its end, the engine's own measured duration is the truth; the
+  // ticking clock only covers the time in between (and a sub-second run would otherwise
+  // freeze on the last tick, which can predate the run's own start event).
+  const elapsed =
+    phase === "done" && result && result.stats.durationMs > 0
+      ? result.stats.durationMs
+      : Math.max(0, now - startedAt.current);
   const copyMs = copyStartedAt.current === null ? 0 : now - copyStartedAt.current;
   const speed = phase === "copying" ? rate(progress.bytes, copyMs) : null;
 
@@ -356,13 +362,15 @@ export function RunPanel({
           </div>
           <Tip
             tip={
-              attached
-                ? "Time since this window reconnected to the run. The run started earlier."
-                : "Time since the run started."
+              phase === "done" && result
+                ? "How long the whole run took, as the engine measured it."
+                : attached
+                  ? "Time since this window reconnected to the run. The run started earlier."
+                  : "Time since the run started."
             }
           >
             <div className="text-right" tabIndex={0}>
-              <div className="hud-label">{attached ? "Since reconnect" : "Elapsed"}</div>
+              <div className="hud-label">{phase === "done" && result ? "Duration" : attached ? "Since reconnect" : "Elapsed"}</div>
               <div className="hud-num text-[22px]" style={{ color: "var(--c-text-dim)" }}>
                 {duration(elapsed)}
               </div>

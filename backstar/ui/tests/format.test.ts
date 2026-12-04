@@ -53,6 +53,11 @@ describe("duration", () => {
   it("never shows a negative time", () => {
     assert.equal(duration(-5000), "0s");
   });
+  it("shows a quick run as under a second, not as nothing", () => {
+    assert.equal(duration(136), "<1s");
+    assert.equal(duration(499), "<1s");
+    assert.equal(duration(500), "1s");
+  });
 });
 
 describe("rate", () => {

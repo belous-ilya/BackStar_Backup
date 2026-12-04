@@ -231,7 +231,10 @@ export function Tip({
       onBlur={hide}
     >
       {described}
-      <span id={id} className="sr-only">
+      {/* `hidden`, not visually-hidden: aria-describedby still reads a directly
+          referenced hidden element, but hidden text never joins its surroundings -- a
+          Tip inside a heading must not put a whole tooltip into the heading's name. */}
+      <span id={id} hidden>
         {tip}
       </span>
       {open &&
@@ -298,12 +301,15 @@ export function Panel({
 /** A panel's caption row: an optional index code, the label, a help tip, and extras. */
 export function SectionHeader({
   code,
+  codeTone = "accent",
   title,
   help,
   right,
   className = "",
 }: {
   code?: string;
+  /** The index code's colour: a danger panel's "!!" reads red, not the accent. */
+  codeTone?: Tone;
   title: ReactNode;
   help?: ReactNode;
   right?: ReactNode;
@@ -313,7 +319,7 @@ export function SectionHeader({
     <div className={`flex flex-wrap items-center justify-between gap-3 ${className}`}>
       <div className="flex min-w-0 items-center gap-2">
         <h2 className="hud-label flex items-center gap-2">
-          {code && <span style={{ color: "var(--c-accent)" }}>{code}</span>}
+          {code && <span style={{ color: toneColor(codeTone) }}>{code}</span>}
           <span>{title}</span>
         </h2>
         {help && <HelpTip tip={help} />}
@@ -550,6 +556,34 @@ export function EmptyState({
   );
 }
 
+/**
+ * A wrapper that scrolls itself into view when it mounts -- for panels that open in
+ * response to a click further down a long page (a confirmation, a restore form), which
+ * would otherwise appear off-screen.
+ */
+export function RevealOnMount({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, []);
+  return <div ref={ref}>{children}</div>;
+}
+
+/** A Windows path with line-break opportunities after each separator, never mid-name. */
+function BreakablePath({ path }: { path: string }) {
+  const parts = path.split(/(?<=[\\/])/);
+  return (
+    <>
+      {parts.map((p, i) => (
+        <span key={i}>
+          {p}
+          {i < parts.length - 1 && <wbr />}
+        </span>
+      ))}
+    </>
+  );
+}
+
 /** A path shown in full, selectable, with a copy button that confirms what it did. */
 export function PathField({ path, label }: { path: string; label: string }) {
   const [copied, setCopied] = useState<"yes" | "no" | null>(null);
@@ -560,7 +594,9 @@ export function PathField({ path, label }: { path: string; label: string }) {
   }, [copied]);
   return (
     <div className="hud-well flex items-center gap-2 px-3 py-2">
-      <span className="selectable min-w-0 flex-1 break-all font-mono text-[12px]">{path}</span>
+      <span className="selectable min-w-0 flex-1 font-mono text-[12px] wrap-anywhere">
+        <BreakablePath path={path} />
+      </span>
       <Tip
         tip={
           copied === "yes"

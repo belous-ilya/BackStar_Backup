@@ -147,7 +147,8 @@ function Toggle({
       />
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-2 text-[13.5px] font-medium">
-          {title}
+          {/* One flex child: a title mixing text and <code> must not get gaps inside it. */}
+          <span>{title}</span>
           {tip && <HelpTip tip={tip} />}
         </span>
         {detail && (
@@ -482,7 +483,7 @@ export function JobEditor({
   if (savedWithScheduleError) {
     return (
       <Panel tone="warn" className="mx-auto flex max-w-180 flex-col gap-4 p-6" role="alert">
-        <SectionHeader code="!!" title="Schedule not applied" />
+        <SectionHeader code="!!" codeTone="warn" title="Schedule not applied" />
         <h2 className="hud-title text-[20px]" style={{ color: "var(--c-warn)" }}>
           Saved, but it will not run on schedule
         </h2>

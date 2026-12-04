@@ -11,7 +11,7 @@ import type {
   SnapshotManifest,
 } from "./types";
 import { dateTime, human, outcomeLabel, plural, relativeTime, toneColor } from "./format";
-import { EmptyState, ErrorText, Icon, Led, Panel, SectionHeader, Tag, Tip, vars } from "./hud";
+import { EmptyState, ErrorText, Icon, Led, Panel, RevealOnMount, SectionHeader, Tag, Tip, vars } from "./hud";
 
 /** The inline panel for restoring one item, opened from a row in the browser. */
 function RestorePanel({
@@ -133,6 +133,7 @@ function RestorePanel({
       <Panel tone={danger ? "danger" : "warn"} className="p-5" role="dialog" aria-label="Confirm overwrite">
         <SectionHeader
           code="!!"
+          codeTone={danger ? "danger" : "warn"}
           title="Confirm overwrite"
           help="Restoring here would replace files that already exist. Nothing has been written yet — choose how to handle them, or cancel."
         />
@@ -211,7 +212,6 @@ function RestorePanel({
   return (
     <Panel tone="ok" className="p-5" aria-label={`Restore ${name}`}>
       <SectionHeader
-        code="R"
         title="Restore"
         help="Copy this item out of the snapshot. The snapshot itself is never changed. You will be asked before any existing file is overwritten."
       />
@@ -777,17 +777,19 @@ export function SnapshotsView({
 
             {restoring && (
               <div className="mt-4">
-                <RestorePanel
-                  key={restoring.rel}
-                  jobId={jobId!}
-                  snapshotId={snapshotId}
-                  rel={restoring.rel}
-                  name={restoring.name}
-                  isDir={restoring.isDir}
-                  busy={busy}
-                  onCancel={() => setRestoring(null)}
-                  onStart={onRestoreStarted}
-                />
+                {/* Keyed with the panel: choosing another item scrolls to it again. */}
+                <RevealOnMount key={restoring.rel}>
+                  <RestorePanel
+                    jobId={jobId!}
+                    snapshotId={snapshotId}
+                    rel={restoring.rel}
+                    name={restoring.name}
+                    isDir={restoring.isDir}
+                    busy={busy}
+                    onCancel={() => setRestoring(null)}
+                    onStart={onRestoreStarted}
+                  />
+                </RevealOnMount>
               </div>
             )}
           </>

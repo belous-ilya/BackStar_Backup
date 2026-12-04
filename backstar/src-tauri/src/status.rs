@@ -427,7 +427,9 @@ fn summarise(jobs: &[JobStatus]) -> (Protection, String, String) {
             (
                 Protection::Protected,
                 if worst < 1 {
-                    "Backed up just now".into()
+                    // `worst` is whole hours, so "< 1" spans up to 59 minutes: "just now"
+                    // would overstate it.
+                    "Backed up within the last hour".into()
                 } else {
                     format!("Backed up {worst} hour{} ago", if worst == 1 { "" } else { "s" })
                 },
@@ -782,6 +784,17 @@ mod tests {
         let plain = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(plain.path().join("snapshots/whatever")).unwrap();
         assert_eq!(snapshot_counts(plain.path(), "T"), (0, 0, 0));
+    }
+
+    /// Under an hour is "within the last hour", never "just now" -- a run 59 minutes ago
+    /// is not just now.
+    #[test]
+    fn a_fresh_headline_does_not_overstate_how_recent_it_is() {
+        let (p, head, _) = summarise(&[js("J", "j", Some(entry("J", "j", "OK", 0)))]);
+        assert!(matches!(p, Protection::Protected));
+        assert_eq!(head, "Backed up within the last hour");
+        let (_, two, _) = summarise(&[js("J", "j", Some(entry("J", "j", "OK", 2)))]);
+        assert_eq!(two, "Backed up 2 hours ago");
     }
 
     #[test]

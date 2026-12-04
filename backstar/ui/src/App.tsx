@@ -124,13 +124,23 @@ export default function App() {
   // Bumped whenever this window starts or finishes a run: a `running_job` answer that
   // was asked for before that change is stale and must not reattach anything.
   const runEpoch = useRef(0);
+  // The run on screen has ended and only its report is showing. The engine is idle then:
+  // nothing is "busy", and starting another run simply replaces the report (which
+  // Activity has already recorded).
+  const runEndedRef = useRef(false);
   const mainRef = useRef<HTMLElement>(null);
   const updater = useAppUpdater();
 
   const setRun = useCallback((r: RunningState | null) => {
     runningRef.current = r;
+    runEndedRef.current = false;
     runEpoch.current += 1;
     setRunning(r);
+  }, []);
+
+  const onSummary = useCallback((s: RunSummary) => {
+    runEndedRef.current = s.phase === "done";
+    setSummary(s);
   }, []);
 
   // A window that reloaded mid-run (the error screen's Reload, or F5) finds the run still
@@ -213,7 +223,9 @@ export default function App() {
   }
 
   function begin(title: string, kind: RunKind, start: () => Promise<unknown>) {
-    if (runningRef.current) return; // every start control is disabled while busy
+    // Every start control is disabled while a run is live; an ended run's report gives
+    // way to the new run.
+    if (runningRef.current && !runEndedRef.current) return;
     runSeq.current += 1;
     setSummary(null);
     setRun({ key: runSeq.current, title, kind, start, attached: false });
@@ -227,7 +239,7 @@ export default function App() {
     );
   }
 
-  const busy = running !== null;
+  const busy = running !== null && summary?.phase !== "done";
   const nav = NAV.find((n) => n.id === view)!;
   const protection = status ? PROTECTION[status.protection] : null;
   const runKind = running ? RUN_KIND[running.kind] : null;
@@ -417,7 +429,7 @@ export default function App() {
                   kind={running.kind}
                   start={running.start}
                   attached={running.attached}
-                  onSummary={setSummary}
+                  onSummary={onSummary}
                   onFinished={() => {
                     setRun(null);
                     setConsoleOpen(false);

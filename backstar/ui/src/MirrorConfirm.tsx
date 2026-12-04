@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { MirrorPreview } from "./types";
 import { human, plural } from "./format";
-import { ErrorText, Icon, Panel, SectionHeader, Stat, Tip } from "./hud";
+import { ErrorText, Icon, Panel, RevealOnMount, SectionHeader, Stat, Tip } from "./hud";
 
 /**
  * The confirmation step for a mirror ("Live Sync") run, shared by Home and the Jobs view:
@@ -52,9 +52,11 @@ export function MirrorConfirm({
   const sample = ready ? preview.deleteSet.slice(0, 8) : [];
 
   return (
+    <RevealOnMount>
     <Panel tone="danger" className="p-6" role="dialog" aria-label={`Confirm sync: ${jobName}`}>
       <SectionHeader
         code="!!"
+        codeTone="danger"
         title="Confirm mirror sync"
         help="A mirror makes the destination an exact copy of the source. This preview walked both folders just now and lists what the sync would change. Nothing has been touched yet."
       />
@@ -141,5 +143,6 @@ export function MirrorConfirm({
         </Tip>
       </div>
     </Panel>
+    </RevealOnMount>
   );
 }

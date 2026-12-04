@@ -29,8 +29,10 @@ export function human(bytes: number): string {
   return `${bytes} B`;
 }
 
-/** A duration as `42s`, `3m 07s` or `2h 05m`. */
+/** A duration as `<1s`, `42s`, `3m 07s` or `2h 05m`. */
 export function duration(ms: number): string {
+  // A quick run took SOME time; "0s" reads like nothing happened.
+  if (ms > 0 && ms < 500) return "<1s";
   const s = Math.max(0, Math.round(ms / 1000));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);

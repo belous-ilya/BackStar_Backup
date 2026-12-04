@@ -284,6 +284,7 @@ function JobCard({
               <span style={{ color: "var(--c-text-faint)" }}>
                 {" · "}
                 {job.lastRun.filesCopied.toLocaleString()} copied
+                {!isMirror && job.lastRun.filesLinked > 0 && ` · ${job.lastRun.filesLinked.toLocaleString()} linked`}
                 {isMirror && job.lastRun.filesDeleted > 0 && ` · ${job.lastRun.filesDeleted.toLocaleString()} deleted`}
                 {job.lastRun.filesFailed > 0 && ` · ${job.lastRun.filesFailed.toLocaleString()} failed`}
               </span>

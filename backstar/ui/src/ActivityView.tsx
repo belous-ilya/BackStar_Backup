@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { HistoryEntry, JobStatus } from "./types";
+import type { HistoryEntry, JobStatus, SnapshotListing } from "./types";
 import { dateTime, duration, historyOutcome, human, plural, relativeTime, type HistoryCategory } from "./format";
 import { EmptyState, ErrorText, Icon, Panel, SectionHeader, Stat, Tag, Tip } from "./hud";
 
@@ -23,14 +23,19 @@ function inFilter(category: HistoryCategory, f: Filter): boolean {
   return category !== "ok";
 }
 
+/** Whether a history entry's snapshot is still on disk, as far as this view could tell. */
+type SnapshotState = "exists" | "pruned" | "unknown";
+
 function EntryRow({
   entry,
   snapshotJobId,
+  snapshotState,
   onOpenSnapshot,
 }: {
   entry: HistoryEntry;
   /** The job to open this entry's snapshot under, when it still exists and has one. */
   snapshotJobId: string | null;
+  snapshotState: SnapshotState;
   onOpenSnapshot: (jobId: string, snapshotId: string) => void;
 }) {
   const o = historyOutcome(entry.outcome);
@@ -93,7 +98,13 @@ function EntryRow({
             </span>
           </Tip>
           {entry.snapshotId &&
-            (snapshotJobId ? (
+            (snapshotJobId && snapshotState === "pruned" ? (
+              <Tip tip="Removed since, by the snapshot retention setting (Settings → Snapshot retention). The newer snapshots that were kept still hold every file that had not changed.">
+                <span tabIndex={0} className="hud-label" style={{ color: "var(--c-text-faint)" }}>
+                  Snapshot pruned
+                </span>
+              </Tip>
+            ) : snapshotJobId ? (
               <Tip tip={`Open snapshot ${entry.snapshotId} in Snapshots to browse and restore its files.`}>
                 <button
                   type="button"
@@ -156,6 +167,40 @@ export function ActivityView({
       unlisten.then((f) => f());
     };
   }, [reload]);
+
+  // Which snapshots are still on disk, per snapshot job, so a history row never offers to
+  // open one that retention has pruned since. Re-read whenever the history changes. A
+  // listing that fails leaves that job "unknown", which keeps the link (the Snapshots
+  // view then shows the real error) rather than claiming something was pruned.
+  const snapshotJobKey = jobs
+    .filter((j) => j.kind === "snapshot")
+    .map((j) => j.jobId)
+    .join(",");
+  const [onDisk, setOnDisk] = useState<Map<string, Set<string> | null>>(new Map());
+  useEffect(() => {
+    if (!snapshotJobKey) return;
+    let disposed = false;
+    const ids = snapshotJobKey.split(",");
+    Promise.all(
+      ids.map((jobId) =>
+        invoke<SnapshotListing>("list_snapshots", { jobId })
+          .then((l) => new Set([...l.manifests.map((m) => m.id), ...l.unreadable.map(([id]) => id), ...l.incomplete]))
+          .catch(() => null),
+      ),
+    ).then((sets) => {
+      if (!disposed) setOnDisk(new Map(ids.map((id, i) => [id, sets[i]])));
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [snapshotJobKey, entries]);
+
+  function snapshotStateFor(jobId: string | null, snapshotId: string | null): SnapshotState {
+    if (!jobId || !snapshotId) return "unknown";
+    const set = onDisk.get(jobId);
+    if (!set) return "unknown";
+    return set.has(snapshotId) ? "exists" : "pruned";
+  }
 
   /** The snapshot job an entry belongs to: by id, or by name for pre-id history lines. */
   function snapshotJobFor(e: HistoryEntry): string | null {
@@ -248,6 +293,7 @@ export function ActivityView({
                   key={`${e.timestamp}-${e.jobId}-${i}`}
                   entry={e}
                   snapshotJobId={snapshotJobFor(e)}
+                  snapshotState={snapshotStateFor(snapshotJobFor(e), e.snapshotId)}
                   onOpenSnapshot={onOpenSnapshot}
                 />
               ))}
