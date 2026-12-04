@@ -54,6 +54,12 @@
   --c-violet: #9d8cff;
 }
 
+/* Layering matters: unlayered CSS beats every Tailwind layer regardless of order, so a
+ * component class written outside a layer silently overrides the utilities placed next
+ * to it (`hud-input w-20` would stay full width). Base element styles live in `base`,
+ * the HUD classes in `components`, and utilities -- Tailwind's own layer -- win over
+ * both, as intended. */
+@layer base {
 * {
   border-color: var(--c-border);
 }
@@ -82,12 +88,6 @@ body {
   overflow: hidden;
 }
 
-/* Paths and log lines stay selectable -- the user needs to copy them. */
-.selectable {
-  user-select: text;
-  cursor: text;
-}
-
 input,
 select,
 textarea {
@@ -97,6 +97,7 @@ textarea {
 :focus-visible {
   outline: 2px solid var(--c-accent);
   outline-offset: 2px;
+}
 }
 
 ::-webkit-scrollbar {
@@ -113,6 +114,13 @@ textarea {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--c-text-faint);
+}
+
+@layer components {
+/* Paths and log lines stay selectable -- the user needs to copy them. */
+.selectable {
+  user-select: text;
+  cursor: text;
 }
 
 /* ------------------------------------------------------------------ type */
@@ -469,6 +477,8 @@ textarea {
 .hud-tooltip strong {
   color: var(--c-accent);
   font-weight: 600;
+}
+
 }
 
 /* ------------------------------------------------------------ keyframes */
