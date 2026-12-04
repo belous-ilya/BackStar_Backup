@@ -26,6 +26,7 @@ Produced by a 7-pass deep review (engine, I/O paths, guards/tests, Tauri shell, 
 ## P1 — High
 
 ### Engine & guards
+
 - **F6** Hardlink parent chosen by folder leaf name only; repo queries are job-blind (`engine.rs:239-241`; `repo.rs:253-255,84-88`). Editing a job's source (same leaf) can link bytes that never existed in the new source; two jobs at one dest cross-link/cross-display history. Fix: read parent manifest; only link against `<parent>/<name>` when `sources[name].original` equals the current canonical source AND `parent.job == job.name`; otherwise copy all.
 - **F7** No content verification anywhere (D1 implements it): `events.rs:76-77` ("copied and verified"), `VerifyDone`/`FileDone.hash` dead, `blake3` unused, "hash-on-copy" doc false (`config.rs:159`).
 - **F8** ±2 s FAT mtime tolerance applied unconditionally (`engine.rs:89-103`; `mirror.rs:52`): same-size edit 1 s after last run compares unchanged even NTFS→NTFS. Fix: gate tolerance on a FAT-family volume being involved (`volume::probe` already knows); NTFS→NTFS requires exact mtime; tolerance-window matches get hash-compared per D1.
@@ -36,6 +37,7 @@ Produced by a 7-pass deep review (engine, I/O paths, guards/tests, Tauri shell, 
 - **F13** Mirror preview/execute drift: run re-walks and deletes whatever is absent then (`mirror.rs:117-216`). Fix: pass preview delete-set into the run; abort back to preview if the fresh delete-set grows beyond it.
 
 ### Shell
+
 - **F14** Heavy sync commands on UI thread (`lib.rs:370-375` preview_mirror walks both trees; `lib.rs:63-67` get_status volume probes; `lib.rs:111-128` schtasks wait; `restore_cmd.rs` list_snapshots parses all manifests). Fix: `#[tauri::command(async)]` / `spawn_blocking`.
 - **F15** Schedule failures invisible: `apply_schedule` error → warn only, UI shows schedule set (`lib.rs:111-115`); `DailySchedule` never validated (`25:61`); no reconciliation. Fix: validate hour/minute in `save_job`, return `scheduleApplied`+error in response, surface in UI.
 - **F16** "Protected" computed from the single best job (`status.rs:175-213`): newest `last_run` wins; never-run requires ALL jobs never-run. Fix: per-job freshness; worst enabled job drives the headline.
@@ -49,6 +51,7 @@ Produced by a 7-pass deep review (engine, I/O paths, guards/tests, Tauri shell, 
 - **F24** CLI restore requires manifest even with explicit dest (`src-restore/lib.rs:247`). Fix: read manifest lazily only for `--original`.
 
 ### UI
+
 - **F25** RunPanel calls `start()` without awaiting listener registration — fast-failing run's `RunDone` lost, panel wedges forever (`RunPanel.tsx:97-146`). Fix: `await listen()` (with disposed guard) before invoking start.
 - **F26** Home status never refreshes after job CRUD (`App.tsx:240-242`). Fix: refresh when view becomes home + on window focus.
 - **F27** Lock-prone browser presets unwarned (`presets.rs:108-126` machinery exists, mandates UI warning; `JobEditor.tsx:261-288` has none). Fix: Tauri command reporting which lock-prone apps are running; inline warning in JobEditor.
@@ -133,7 +136,7 @@ Produced by a 7-pass deep review (engine, I/O paths, guards/tests, Tauri shell, 
 ## Fix log
 
 | Wave | Findings | Status |
-|---|---|---|
+| --- | --- | --- |
 | A1a engine truthfulness | F1, F4, F5, F31, F32, F33 | done (2026-09-22) |
 | A1b engine guards | F6, F8, F9, F10, F11, F12, F13 | done (2026-09-22) |
 | A1c engine concurrency | F3 (engine side), F38, F39 | done (2026-09-22) |
