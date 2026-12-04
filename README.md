@@ -19,6 +19,14 @@ BackStar backs up what you tell it to, the way it told you it would. Point it at
 
 It's a native desktop app — a small Rust engine driving a React UI through Tauri — built to replace a PowerShell + WinForms tool of the same name after that tool quietly proved it could lie about what it had protected.
 
+![BackStar's command center: an integrity ring showing every job protected, the last and next run, and a card per job](docs/screenshots/command-center.png)
+
+| Backup in progress | Snapshot browser |
+| --- | --- |
+| ![A backup in progress: phase steps, a segmented progress meter, transfer rate and time left](docs/screenshots/backup-in-progress.png) | ![The snapshot browser: a timeline of snapshots and the files inside one, each restorable](docs/screenshots/snapshot-browser.png) |
+| **Mirror sync preview** | **Restore overwrite guard** |
+| ![A mirror sync preview listing exactly what will be added and deleted before anything changes](docs/screenshots/mirror-sync-preview.png) | ![The restore overwrite guard warning that a file at the destination is newer than the backup](docs/screenshots/overwrite-guard.png) |
+
 ## Why it exists
 
 The original BackStar worked, mostly. It also had four silent-correctness bugs discovered during a full audit: unicode filenames broke its ANSI-codepage log parser, its own history file already contained an unresolved 8.3 short path (`C:\Users\ST3ADY~1\...`) that defeated its destination-safety guard, its verification pass compared file *metadata* instead of content, and a save could be interrupted mid-write with no atomic fallback. None of those are edge cases in a tool whose entire job is "tell me the truth about whether my files are safe."
@@ -32,7 +40,8 @@ Rather than patch around a WinForms timer parsing `robocopy.exe`'s stdout, BackS
 - Versioned, point-in-time backups. Every run creates a new, complete snapshot.
 - Unchanged files are hardlinked, not recopied — N snapshots cost roughly one snapshot's worth of disk, on any filesystem that supports hardlinks.
 - Verified, not assumed: every copied file is BLAKE3-hashed as it is written, then re-read and compared once the copy phase finishes. A mismatch counts as a failed file — a run never reports a clean success over a bad copy.
-- Retention you control. Each job keeps its newest 30 snapshots by default and prunes its own older ones — only after a successful run, never on a failed or cancelled one, and never another job's snapshots at a shared destination. Set `keepSnapshots` to `null` in the config file to keep everything.
+- Retention you control. Each job keeps its newest 30 snapshots by default and prunes its own older ones — only after a successful run, never on a failed or cancelled one, and never another job's snapshots at a shared destination. Change the number, or keep every snapshot, in Settings.
+- Jobs sharing a destination stay independent: each links only against its own previous snapshot, so alternating jobs never fall back to full copies.
 - Every snapshot records the original location of everything in it, in its own manifest inside the repository, so "restore to where it came from" needs no state from the app that took the backup.
 
 ### Live Sync (Mirror mode)
@@ -51,9 +60,18 @@ Rather than patch around a WinForms timer parsing `robocopy.exe`'s stdout, BackS
 
 - One-click sources for Desktop, Documents, Pictures, Downloads, and App Settings (`%AppData%\Roaming`) — resolved through the real Windows *Known Folder* API, not a hardcoded path, so a relocated Downloads folder is found correctly instead of silently backing up an empty stub.
 
+### A control panel that explains itself
+
+- One honest verdict up front: an integrity ring and a status light per job, computed by the engine — fresh, out of date, at risk, never run — so the screen can never claim more protection than exists.
+- Built-in help everywhere. Every control, badge and readout explains what it does and how on hover *and* on keyboard focus, and every section carries a help hint — no manual needed.
+- A run console with live phase steps, a byte-accurate progress meter, transfer rate and time left. Runs keep going while you browse the rest of the app, and a window that reloads mid-run reconnects to the run instead of losing it.
+- Screens link up: a job card opens its snapshots or its editor, an Activity entry opens the snapshot it made, and empty states lead straight into creating a job.
+- The job editor checks the destination drive as you pick it (filesystem, hardlink support) and asks before discarding unsaved changes.
+- Settings for snapshot retention, update checks, and where BackStar keeps its own configuration, history and scheduled-run log.
+
 ### Updates
 
-- Checks GitHub Releases for a newer version on startup, and on demand from the sidebar's "Check for updates". Downloads with progress shown, then closes and restarts into the new version — jobs, config, and history are untouched. Update packages are signed; the app verifies the signature against a public key baked in at build time before installing anything, and an offline or failed check never interrupts the app.
+- Checks GitHub Releases for a newer version on startup, and on demand from the sidebar's "Check for updates" or Settings. Downloads with progress shown, then closes and restarts into the new version — jobs, config, and history are untouched. Update packages are signed; the app verifies the signature against a public key baked in at build time before installing anything, and an offline or failed check never interrupts the app.
 
 ### Unattended and background-friendly
 
@@ -113,9 +131,14 @@ Prerequisites: Rust (stable, MSVC toolchain), Node.js + pnpm, and the WebView2 r
 ```powershell
 cd backstar
 pnpm install
+# Once per fresh clone: the app bundles the portable restore tool, and the Tauri build
+# step refuses to compile anything in the app crate until it exists.
+cargo build --release -p backstar-restore
 pnpm tauri dev      # run the app with hot reload
-cargo test --workspace   # run the engine + app test suite
+cargo test --workspace   # run the engine + app + restore CLI test suite
 cargo clippy --workspace --all-targets
+pnpm build          # typecheck and build the UI
+pnpm test           # UI unit tests (Node's built-in runner; Node 22.18 or newer)
 ```
 
 ## Releasing
@@ -126,13 +149,13 @@ The update-signing private key lives in the `TAURI_SIGNING_PRIVATE_KEY` repo sec
 
 ## Quality
 
-BackStar carries 348 Rust tests across the engine, the app shell, and the restore CLI, including:
+BackStar carries 360 Rust tests across the engine, the app shell, and the restore CLI, plus UI unit tests for the formatting and status logic, including:
 
 - A **golden restore test** — backs up a fixture tree with unicode names, near-`MAX_PATH` paths, alternate data streams, read-only/hidden files, and a zero-byte file, then restores it and byte-compares every file against the original.
 - A **hardlink safety test** — writes into a file inside snapshot *N* and asserts snapshot *N-1* is untouched, guarding the single most dangerous failure mode a hardlinked snapshot store can have.
 - Regression tests for every documented bug in the original PowerShell implementation, so none of them can come back.
 
-Every feature that touches the real OS — the system tray, single-instance enforcement, and Windows Task Scheduler integration — was verified against the actual OS behavior (real process counts, real window state, a real `schtasks.exe` round trip) rather than trusted on inspection alone.
+Every feature that touches the real OS — the system tray, single-instance enforcement, and Windows Task Scheduler integration — was verified against the actual OS behavior (real process counts, real window state, a real `schtasks.exe` round trip) rather than trusted on inspection alone. The 2.2 release was also exercised end to end through the same headless path Task Scheduler uses: hardlinking across runs, a file locked mid-run (partial outcome, exit code 3), per-job retention, a mirror's staged deletions, and a byte-identical restore with the portable tool. Every finding and its fix is logged in [docs/AUDIT.md](docs/AUDIT.md).
 
 ## License
 
