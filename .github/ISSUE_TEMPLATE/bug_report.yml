@@ -1,0 +1,87 @@
+name: Bug report
+description: Something in BackStar didn't work the way it said it would.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. **Security problems go to the [private report form](https://github.com/belous-ilya/BackStar_Backup/security/advisories/new), not here.**
+        Before pasting anything, remove folder names or paths you'd rather not make public.
+  - type: input
+    id: version
+    attributes:
+      label: BackStar version
+      description: Shown in Settings → Updates, and at the bottom of the sidebar.
+      placeholder: "2.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows version
+      options:
+        - Windows 11
+        - Windows 10
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: What were you doing?
+      options:
+        - Snapshot backup
+        - Mirror sync
+        - Restore (in the app)
+        - Restore (BackStar-Restore.exe)
+        - Scheduled run
+        - Creating or editing a job
+        - Updating BackStar
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: destination
+    attributes:
+      label: Backup destination
+      options:
+        - Internal drive
+        - External USB drive
+        - Network share
+        - Not relevant
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you saw, including any message BackStar showed.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Create a snapshot job with ...
+        2. Press Back up now
+        3. ...
+  - type: textarea
+    id: report
+    attributes:
+      label: Run report or Activity entry
+      description: Copy the outcome, warnings and failed files from the run report, or the matching row in Activity. For scheduled runs, the scheduled-run log's location is listed in Settings → App data.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this hasn't been reported yet.
+          required: true
+        - label: This is not a security vulnerability (those go to the private report form).
+          required: true

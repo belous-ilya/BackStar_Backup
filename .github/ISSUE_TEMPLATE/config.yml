@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/belous-ilya/BackStar_Backup/security/advisories/new
+    about: Please report security problems privately, not in a public issue.
+  - name: How BackStar works
+    url: https://github.com/belous-ilya/BackStar_Backup/blob/main/docs/ARCHITECTURE.md
+    about: The engine, the run lifecycle and the safety rules, explained.
