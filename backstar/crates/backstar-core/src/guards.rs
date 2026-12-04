@@ -400,13 +400,14 @@ mod tests {
     #[test]
     fn a_nonexistent_destination_behind_a_junction_is_resolved_through_the_junction() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("proj");
+        let root = crate::test_root(&tmp);
+        let src = root.join("proj");
         std::fs::create_dir_all(&src).unwrap();
-        let junc = tmp.path().join("junc");
+        let junc = root.join("junc");
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&junc)
-            .arg(tmp.path())
+            .arg(&root)
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
@@ -482,7 +483,7 @@ mod tests {
     #[test]
     fn a_verbatim_spelling_with_a_missing_leaf_compares_against_the_plain_one() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("proj");
+        let src = crate::test_root(&tmp).join("proj");
         std::fs::create_dir_all(&src).unwrap();
 
         let dest = PathBuf::from(format!(r"\\?\{}\new-leaf", src.display()));

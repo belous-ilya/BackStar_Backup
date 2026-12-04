@@ -1448,9 +1448,11 @@ mod tests {
     #[test]
     fn a_manifest_write_failure_names_the_complete_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("proj");
+        // The error text carries the canonical path, so the expectation must too.
+        let root = crate::test_root(&tmp);
+        let src = root.join("proj");
         touch(&src.join("a.txt"), "a");
-        let dest = tmp.path().join("backup");
+        let dest = root.join("backup");
         let j = job(vec![src], dest.clone());
 
         let mut hooks = RunHooks::production();
@@ -2224,16 +2226,18 @@ mod tests {
     #[test]
     fn git_gc_runs_for_git_sources_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let git_src = tmp.path().join("repo-src");
+        // The hook receives canonicalised sources, so the expectations must be canonical.
+        let root = crate::test_root(&tmp);
+        let git_src = root.join("repo-src");
         touch(&git_src.join("f.txt"), "x");
         std::fs::create_dir_all(git_src.join(".git")).unwrap();
-        let worktree_src = tmp.path().join("worktree-src");
+        let worktree_src = root.join("worktree-src");
         touch(&worktree_src.join("f.txt"), "x");
         std::fs::write(worktree_src.join(".git"), "gitdir: elsewhere").unwrap();
-        let plain_src = tmp.path().join("plain");
+        let plain_src = root.join("plain");
         touch(&plain_src.join("f.txt"), "x");
 
-        let mut j = job(vec![git_src.clone(), worktree_src.clone(), plain_src], tmp.path().join("backup"));
+        let mut j = job(vec![git_src.clone(), worktree_src.clone(), plain_src], root.join("backup"));
         j.git_gc = true;
 
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

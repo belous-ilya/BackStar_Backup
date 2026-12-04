@@ -634,9 +634,11 @@ mod tests {
     #[test]
     fn restore_to_original_location_uses_the_manifest() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("proj");
+        // The manifest records canonical source paths, so the expectation must be canonical.
+        let root = crate::test_root(&tmp);
+        let src = root.join("proj");
         touch(&src.join("f.txt"), "original content");
-        let backup = tmp.path().join("backup");
+        let backup = root.join("backup");
 
         let job = Job {
             id: "t".into(),
