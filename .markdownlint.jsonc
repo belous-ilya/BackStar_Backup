@@ -1,0 +1,16 @@
+{
+  // These docs are written one paragraph per line, as GitHub renders them; hard-wrapping
+  // at 80 columns is not this project's style.
+  "MD013": false,
+  // GitHub READMEs need a little HTML that Markdown cannot express: a centred header
+  // (h1, p, img), badge links (a, b, br) and collapsible FAQ entries (details, summary).
+  // Only these elements are allowed, so any other inline HTML is still reported.
+  "MD033": {
+    "allowed_elements": ["h1", "p", "a", "img", "b", "br", "details", "summary"]
+  },
+  // A changelog repeats "Added" and "Fixed" under every version: duplicate headings are
+  // only a problem between siblings.
+  "MD024": {
+    "siblings_only": true
+  }
+}
